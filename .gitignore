@@ -1,10 +1,16 @@
 *.o
 *.ko
+*.ko.xz
+*.ko.zst
 *.mod
 *.mod.c
 *.mod.o
 *.symvers
 *.order
+*.a
 .*.cmd
 .tmp_versions/
 .cache.mk
+tests/unit/test_logic
+tests/unit/test_logic.dSYM/
+dist/
