@@ -1,0 +1,99 @@
+# Configuration, Conntrack Marks, and Observability
+
+## Module Parameters
+
+All runtime-writable parameters validate inputs via `module_param_cb` callbacks
+synchronized with `config_mutex` and `WRITE_ONCE()`/`READ_ONCE()`. Invalid
+values are rejected with `-EINVAL` or `-EOPNOTSUPP` without altering active
+state.
+
+| Parameter | Default | Runtime Writable | Validation / Semantics |
+|---|---|:---:|---|
+| `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = hook exits immediately on first check. |
+| `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). `0` = opt-in active outbound synthetic packet mode. Rejected with `-EOPNOTSUPP` if `inbound_synack=1`. |
+| `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows automatically; `0` = match only packets with `skb->mark == fwmark`. |
+| `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`. Rejected with `-EOPNOTSUPP` when `observe_only=0`. |
+| `skip_private` | `1` (`true`) | Yes (`0644`) | `1` = skip RFC 1918, CGNAT (`100.64.0.0/10`), link-local, ULA, documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), benchmarking, discard, and local NAT64 destinations. Note: loopback, unspecified, multicast, and broadcast are **always** skipped even when `skip_private=0`. |
+| `enable_ipv4` | `1` (`true`) | Yes (`0644`) | Enable IPv4 `POST_ROUTING` hook processing. |
+| `enable_ipv6` | `1` if `CONFIG_IPV6` else `0` | Yes (`0644`) | Enable IPv6 `POST_ROUTING` hook processing. Setting `1` on an IPv4-only kernel is rejected with `-EOPNOTSUPP`. |
+| `ttl` | `3` | Yes (`0644`) | Synthetic packet IPv4 TTL / IPv6 Hop Limit (`0..255`; `0` = inherit original packet TTL/Hop Limit). Values `> 255` rejected with `-EINVAL`. |
+| `bad_csum` | `0` (`false`) | Yes (`0644`) | `1` = XOR `0x1234` into synthetic packet TCP checksum (`CHECKSUM_NONE`). |
+| `repeat` | `1` | Yes (`0644`) | Synthetic packet copies per flow in active mode (`1..4`). Values `< 1` or `> 4` rejected with `-EINVAL`. |
+| `fwmark` | `0x50520001` | Yes (`0644`) | Required `skb->mark` when `auto_mode=0`. Accepts decimal or `0x` hex. |
+| `oif` | `""` | Load-time (`0444`) | Optional egress interface name allowlist. Validated with `dev_valid_name()`; `"lo"` is rejected with `-EINVAL`. Empty matches all non-loopback devices. |
+| `preset` | `"ssh"` | Load-time (`0444`) | Initial payload preset: `"ssh"` or `"h2c"` only. Unknown values rejected with `-EINVAL`. |
+| `ct_mark_bit` | `30` | Load-time (`0444`) | Bit index (`0..31`) reserved in `ct->mark` (`1 << ct_mark_bit`) in active mode. Values `> 31` rejected with `-EINVAL`. |
+
+## Conntrack Mark Ownership (`ct->mark`)
+
+- **Passive mode (`observe_only=1`)**: `nf_preface` **never writes** `ct->mark`.
+- **Active mode (`observe_only=0`)**: `nf_preface` claims a single bit
+  `ct_done_mask = BIT(ct_mark_bit)` (default bit 30 = `0x40000000`) atomically
+  via `try_cmpxchg()` on confirmed, eligible external TCP flows only.
+- **Unrelated flows**: Non-TCP, private/non-unicast, loopback, and non-matching
+  `oif` flows never have `ct->mark` modified.
+- **Coexistence with `nftables` / `iptables`**:
+  - Reserve `ct_mark_bit` exclusively for `nf_preface`.
+  - Any `nftables` or `iptables` rule that modifies `ct mark` MUST preserve
+    this bit using a mask, e.g.:
+    - `nftables`: `ct mark set ct mark | 0x00000001` (not `ct mark set 1`)
+    - `iptables`: `-j CONNMARK --set-xmark 0x1/0x3fffffff`
+  - Unmasked writes from firewall rules can race with or clear `ct_done_mask`.
+- **Module reload persistence**: `ct->mark` bits live in `nf_conntrack` entries,
+  not in `nf_preface`. Reloading `nf_preface` with the same `ct_mark_bit`
+  preserves already-marked flows; reloading with a different `ct_mark_bit`
+  leaves old bits untouched and treats existing flows as unmarked on the new bit.
+- **Runtime config changes on existing flows**:
+  - Changing `ttl`, `bad_csum`, `repeat`, or `/proc/nf_preface/payload` affects
+    only future unmarked flows (not flows already marked with `ct_done_mask`).
+  - Switching `enabled=0` immediately stops all processing for both new and
+    existing flows.
+
+## `/proc/nf_preface/payload`
+
+- Mode `0600` (root-only), enforces `CAP_NET_ADMIN` on both read and write.
+- Accepts **arbitrary opaque bytes** (`1..1400` bytes); no protocol parser or
+  grammar validation is performed in the kernel.
+- Updates use RCU (`kfree_rcu`) without stopping packet processing.
+
+## `/proc/nf_preface/stats`
+
+Mode `0444` (read-only). Displays effective configuration followed by monotonic
+per-CPU counters (accumulated since module load; reset only when the module is
+unloaded and reloaded):
+
+| Field | Unit | Meaning |
+|---|---|---|
+| `observed_v4_out_packets` | packets | Eligible outbound IPv4 TCP data packets observed (`observe_only=1`). |
+| `observed_v4_in_synack_packets` | packets | Eligible inbound IPv4 `SYN+ACK` packets observed (`observe_only=1`, `inbound_synack=1`). |
+| `observed_v6_out_packets` | packets | Eligible outbound IPv6 TCP data packets observed (`observe_only=1`). |
+| `observed_v6_in_synack_packets` | packets | Eligible inbound IPv6 `SYN+ACK` packets observed (`observe_only=1`, `inbound_synack=1`). |
+| `inject_v4_out_attempts` | flow attempts | Outbound IPv4 flows where active injection was attempted after claiming the flow. |
+| `inject_v4_out_success` | flows | Outbound IPv4 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
+| `inject_v6_out_attempts` | flow attempts | Outbound IPv6 flows where active injection was attempted after claiming the flow. |
+| `inject_v6_out_success` | flows | Outbound IPv6 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
+| `decoy_packets_sent` | packets | Total synthetic packets successfully transmitted (scales with `repeat`). |
+| `skipped_done_packets` | packets | Packets exited early in active mode because `ct->mark` already had `ct_done_mask` set. |
+| `skipped_private_packets` | packets | Packets skipped due to non-unicast or private destination address. |
+| `skipped_oif_packets` | packets | Packets skipped due to loopback or non-matching `oif`. |
+| `skipped_unsupported_packets` | packets | Packets skipped due to fragments, IPv6 extension headers, XFRM/IPsec, MTU limit, unconfirmed conntrack, or malformed headers. |
+| `alloc_errors` | errors | `alloc_skb()` / `skb_copy()` / `skb_dst_force()` failures. |
+| `tx_errors` | errors | `dst_output()` failures (e.g., firewall drop `-EPERM` or qdisc `NET_XMIT_DROP`). |
+
+### Exporting to Prometheus Textfile Collector / `vmagent`
+
+Because `/proc/nf_preface/stats` uses consistent `snake_case: value` lines, a
+cron/systemd timer can export metrics with zero kernel dependencies:
+
+```bash
+awk -F': *' '
+  /^(observed_|inject_|decoy_|skipped_|alloc_|tx_)/ {
+    printf "# TYPE nf_preface_%s_total counter\nnf_preface_%s_total %s\n", $1, $1, $2
+  }
+  /^(enabled|observe_only|auto_mode|inbound_synack|skip_private|enable_ipv4|enable_ipv6|ttl|bad_csum|repeat|payload_bytes):/ {
+    printf "# TYPE nf_preface_config_%s gauge\nnf_preface_config_%s %s\n", $1, $1, $2
+  }
+' /proc/nf_preface/stats > /var/lib/node_exporter/textfile_collector/nf_preface.prom.$$ \
+  && mv /var/lib/node_exporter/textfile_collector/nf_preface.prom.$$ \
+        /var/lib/node_exporter/textfile_collector/nf_preface.prom
+```

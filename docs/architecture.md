@@ -1,0 +1,54 @@
+# Architecture
+
+## Hook Placement and Scope
+
+`nf_preface` registers `NF_INET_POST_ROUTING` hooks in the initial network
+namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
+`NF_IP6_PRI_LAST - 1` when `CONFIG_IPV6` is enabled).
+
+- **Ordinary packet verdict**: Every ordinary packet returns `NF_ACCEPT`.
+  Downstream hooks (including `NF_IP_PRI_CONNTRACK_CONFIRM`,
+  `NF_IP_PRI_SELINUX_LAST`, and `nftables`/`iptables` chains at `INT_MAX`)
+  always execute normally, and `ip_output()`/`ip6_output()` receive unaltered
+  transmission status codes.
+- **Read-only inspection**: Network and transport headers are read through
+  `skb_header_pointer()` using explicit L3/L4 offsets (`nh_off + iph->ihl * 4`
+  for IPv4 and `nh_off + sizeof(struct ipv6hdr)` for IPv6). This avoids
+  mutating or linearizing non-linear SKBs and works accurately on forwarded
+  packets where `skb_transport_offset(skb)` may not point past the IP header.
+- **Active synthetic packet path (opt-in, `observe_only=0`)**:
+  - Applies only to established outbound TCP data segments (`ACK` set, no
+    `SYN`/`FIN`/`RST`, non-zero TCP payload).
+  - Allocates a new `sk_buff` (`GFP_ATOMIC`) with device-aware headroom
+    (`max(LL_RESERVED_SPACE(dev), LL_MAX_HEADER)`) and tailroom
+    (`dev->needed_tailroom`).
+  - Obtains a refcounted `dst_entry` via `skb_dst_copy()` + `skb_dst_force()`
+    so `SKB_DST_NOREF` routes are safely promoted under RCU.
+  - Skips IPsec/XFRM (`dst_xfrm() != NULL`) and packets exceeding `dst_mtu()`.
+  - Marks the synthetic SKB `IP_CT_UNTRACKED` and transmits via
+    `dst_output(state->net, NULL, skb)` so `POST_ROUTING` policies apply while
+    preventing hook recursion and NAT double-translation.
+
+## Synchronization and Memory Model
+
+| Shared Resource | Writer Synchronization | Reader Synchronization | Reclamation / Notes |
+|---|---|---|---|
+| Runtime parameters (`enabled`, `observe_only`, `ttl`, etc.) | Serialized by `config_mutex`; stored with `WRITE_ONCE()` | Lockless `READ_ONCE()` in hooks and `/proc` | Prevents KCSAN data races and invalid cross-parameter transitions (e.g. `observe_only=0` + `inbound_synack=1`). |
+| Load-time parameters (`oif`, `preset`, `ct_mark_bit`, `ct_done_mask`) | Validated once in `nf_preface_init()` | Plain read (immutable after init) | `0444` sysfs attributes. |
+| `active_payload` (`__rcu`) | Serialized by `payload_write_mutex`; published via `rcu_assign_pointer()` | Packet hooks: `rcu_read_lock()` + `rcu_dereference()`. `/proc` read: `payload_write_mutex` + `GFP_KERNEL` copy | Previous payloads freed via `kfree_rcu()`. Exit path clears pointer under mutex and runs `synchronize_rcu()` + `rcu_barrier()`. |
+| `pcpu_stats` | `get_cpu_ptr()` + `u64_stats_update_begin_irqsave()` | `/proc/nf_preface/stats`: `u64_stats_fetch_begin()` / `u64_stats_fetch_retry()` | Tear-free 64-bit counters on 32-bit architectures; zero-overhead no-op sync on 64-bit; `CONFIG_DEBUG_PREEMPT`-safe. |
+| `ct->mark` bit | Atomic `try_cmpxchg()` + `nf_conntrack_event_cache(IPCT_MARK, ct)` | `READ_ONCE(ct->mark)` | Touched **only** in active mode on confirmed, eligible external TCP flows. Never modified in passive mode. |
+
+## Module Lifecycle
+
+1. **Init (`nf_preface_init`)**:
+   - Validates all load-time parameters before allocating resources.
+   - Initializes per-CPU `u64_stats_sync` structures across all possible CPUs.
+   - Allocates initial RCU payload using `struct_size()`.
+   - Registers IPv4 hook, then IPv6 hook (if `CONFIG_IPV6`).
+   - Creates `/proc/nf_preface/{stats,payload}` (if `CONFIG_PROC_FS`).
+   - Rolls back all prior steps cleanly if any step fails.
+2. **Exit (`nf_preface_exit`)**:
+   - Removes `/proc/nf_preface` first (waits for active `/proc` I/O).
+   - Unregisters Netfilter hooks (waits for active hook executions via `synchronize_net()`).
+   - Clears `active_payload`, runs `synchronize_rcu()` + `rcu_barrier()`, and frees the final payload.
