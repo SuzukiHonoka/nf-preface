@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build reproducible source archive and publish release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag matches module and DKMS versions
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          HDR_VER="$(awk -F'"' '/#define NF_PREFACE_VERSION/ {print $2}' nf_preface_logic.h)"
+          DKMS_VER="$(awk -F'"' '/^PACKAGE_VERSION=/ {print $2}' dkms.conf)"
+          echo "Tag=${TAG_VER} Header=${HDR_VER} DKMS=${DKMS_VER}"
+          test "${TAG_VER}" = "${HDR_VER}"
+          test "${TAG_VER}" = "${DKMS_VER}"
+
+      - name: Run host unit tests
+        run: make test-unit
+
+      - name: Create source release tarball and SHA-256 checksums
+        run: |
+          mkdir -p dist
+          ARCHIVE="dist/nf-preface-${GITHUB_REF_NAME}.tar.gz"
+          git archive --format=tar.gz --prefix="nf-preface-${GITHUB_REF_NAME#v}/" \
+            -o "${ARCHIVE}" "${GITHUB_REF_NAME}"
+          (cd dist && sha256sum "nf-preface-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/nf-preface-${GITHUB_REF_NAME}.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "nf-preface ${GITHUB_REF_NAME}" \
+            --generate-notes

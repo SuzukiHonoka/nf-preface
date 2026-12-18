@@ -1,0 +1,261 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly debug-kernel & matrix validation (Sundays at 04:00 UTC)
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  style:
+    name: Coding style & shell lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck linux-headers-$(uname -r)
+
+      - name: Check version consistency
+        run: |
+          HDR_VER="$(awk -F'"' '/#define NF_PREFACE_VERSION/ {print $2}' nf_preface_logic.h)"
+          DKMS_VER="$(awk -F'"' '/^PACKAGE_VERSION=/ {print $2}' dkms.conf)"
+          echo "Header version: ${HDR_VER}, DKMS version: ${DKMS_VER}"
+          test -n "${HDR_VER}"
+          test "${HDR_VER}" = "${DKMS_VER}"
+
+      - name: Shell script lint
+        run: |
+          bash -n tests/integration/run_integration.sh scripts/benchmark.sh
+          shellcheck tests/integration/run_integration.sh scripts/benchmark.sh
+
+      - name: Checkpatch
+        run: |
+          if [ -x "/lib/modules/$(uname -r)/build/scripts/checkpatch.pl" ]; then
+            /lib/modules/$(uname -r)/build/scripts/checkpatch.pl \
+              --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
+              --file nf_preface.c nf_preface_logic.h tests/kunit/nf_preface_test.c
+          else
+            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl -o /tmp/checkpatch.pl
+            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/spelling.txt -o /tmp/spelling.txt
+            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/const_structs.checkpatch -o /tmp/const_structs.checkpatch
+            chmod +x /tmp/checkpatch.pl
+            /tmp/checkpatch.pl \
+              --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
+              --file nf_preface.c nf_preface_logic.h tests/kunit/nf_preface_test.c
+          fi
+
+  unit-tests:
+    name: Host unit tests (GCC + Clang ASan/UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc clang
+
+      - name: Run unit tests with GCC + ASan/UBSan
+        run: |
+          make test-unit HOST_CC=gcc HOST_CFLAGS="-std=c11 -Wall -Wextra -Werror -Wpedantic -O2 -fsanitize=address,undefined"
+
+      - name: Run unit tests with Clang + ASan/UBSan
+        run: |
+          make test-unit HOST_CC=clang HOST_CFLAGS="-std=c11 -Wall -Wextra -Werror -Wpedantic -O2 -fsanitize=address,undefined"
+
+  build-gcc:
+    name: GCC kernel module build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install kernel headers and GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential linux-headers-$(uname -r)
+
+      - name: Build module with W=1
+        run: |
+          make check
+          make clean
+
+  build-clang:
+    name: Clang/LLVM kernel module build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install kernel headers and LLVM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang lld llvm linux-headers-$(uname -r)
+
+      - name: Build module with Clang (W=1)
+        run: |
+          make check KBUILD_EXTRA_ARGS="CC=clang"
+          make clean
+
+  sparse:
+    name: Sparse static analysis
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install kernel headers and Sparse
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential sparse linux-headers-$(uname -r)
+
+      - name: Run Sparse (C=2 W=1)
+        run: |
+          make sparse
+          make clean
+
+  kernel-matrix:
+    name: Kernel compatibility matrix (${{ matrix.kver }}, ${{ matrix.cfg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kver: "6.6.68"
+            cfg: "ipv6"
+          - kver: "6.12.10"
+            cfg: "ipv6"
+          - kver: "6.12.10"
+            cfg: "ipv4-only"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils build-essential
+
+      - name: Prepare kernel headers (${{ matrix.kver }}, ${{ matrix.cfg }})
+        run: |
+          MAJOR="${{ matrix.kver }}"
+          MAJOR="${MAJOR%%.*}"
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${{ matrix.kver }}.tar.xz" \
+            -o "/tmp/linux-${{ matrix.kver }}.tar.xz"
+          tar -xf "/tmp/linux-${{ matrix.kver }}.tar.xz" -C /tmp
+          cd "/tmp/linux-${{ matrix.kver }}"
+          make defconfig
+          ./scripts/config --enable CONFIG_MODULES
+          ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NF_CONNTRACK
+          ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
+          ./scripts/config --enable CONFIG_PROC_FS
+          ./scripts/config --enable CONFIG_KUNIT
+          if [ "${{ matrix.cfg }}" = "ipv4-only" ]; then
+            ./scripts/config --disable CONFIG_IPV6
+          else
+            ./scripts/config --enable CONFIG_IPV6
+          fi
+          make olddefconfig
+          make -j"$(nproc)" modules_prepare
+
+      - name: Build module and KUnit tests against Linux ${{ matrix.kver }}
+        run: |
+          KDIR="/tmp/linux-${{ matrix.kver }}"
+          make KDIR="$KDIR" W=1 modules
+          make -C "$KDIR" M="${PWD}/tests/kunit" W=1 modules
+
+  dkms:
+    name: DKMS packaging validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install DKMS and kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dkms build-essential linux-headers-$(uname -r)
+
+      - name: Verify DKMS add/build/remove lifecycle
+        run: |
+          VER="$(awk -F'"' '/^PACKAGE_VERSION=/ {print $2}' dkms.conf)"
+          SRC_DIR="/usr/src/nf-preface-${VER}"
+          sudo mkdir -p "${SRC_DIR}"
+          sudo cp Makefile Kbuild dkms.conf nf_preface.c nf_preface_logic.h "${SRC_DIR}/"
+          sudo dkms add -m nf-preface -v "${VER}"
+          sudo dkms build -m nf-preface -v "${VER}"
+          sudo dkms status -m nf-preface -v "${VER}"
+          sudo dkms remove -m nf-preface -v "${VER}" --all
+          sudo rm -rf "${SRC_DIR}"
+
+  vm-integration:
+    name: Isolated VM regression tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install QEMU and virtme-ng
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential linux-headers-$(uname -r) linux-image-$(uname -r) \
+            qemu-system-x86 python3-pip iproute2 nftables
+          pip3 install --break-system-packages virtme-ng
+
+      - name: Build module
+        run: make check
+
+      - name: Run isolated VM regression suite
+        run: |
+          vng --run "/boot/vmlinuz-$(uname -r)" --memory 1G --cpus 2 -- \
+            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"
+
+  debug-kernel:
+    name: Scheduled KASAN/UBSAN/lockdep debug kernel run
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
+            build-essential qemu-system-x86 python3-pip iproute2 nftables
+          pip3 install --break-system-packages virtme-ng
+
+      - name: Build debug kernel (KASAN/UBSAN/lockdep/kmemleak) and test in VM
+        run: |
+          KVER="6.12.10"
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" \
+            -o "/tmp/linux-${KVER}.tar.xz"
+          tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
+          cd "/tmp/linux-${KVER}"
+          vng --kconfig --kconfig-opts CONFIG_NETFILTER=y \
+            --kconfig-opts CONFIG_NF_CONNTRACK=y \
+            --kconfig-opts CONFIG_NF_CONNTRACK_MARK=y \
+            --kconfig-opts CONFIG_NF_TABLES=y \
+            --kconfig-opts CONFIG_NFT_CT=y \
+            --kconfig-opts CONFIG_KASAN=y \
+            --kconfig-opts CONFIG_UBSAN=y \
+            --kconfig-opts CONFIG_PROVE_LOCKING=y \
+            --kconfig-opts CONFIG_DEBUG_PREEMPT=y \
+            --kconfig-opts CONFIG_DEBUG_KMEMLEAK=y \
+            --kconfig-opts CONFIG_KUNIT=y
+          make -j"$(nproc)" bzImage modules
+          cd "${GITHUB_WORKSPACE}"
+          make KDIR="/tmp/linux-${KVER}" W=1 modules
+          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --memory 2G --cpus 2 -- \
+            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"
