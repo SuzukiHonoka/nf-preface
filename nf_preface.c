@@ -73,6 +73,12 @@
 
 #define NF_PREFACE_PROC_DIR	"nf_preface"
 
+#ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
+static const bool active_tx_supported = true;
+#else
+static const bool active_tx_supported;
+#endif
+
 static const u8 preset_ssh[] = "SSH-2.0-OpenSSH_9.6\r\n";
 static const u8 preset_h2c[] = {
 	'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2', '.', '0',
@@ -163,6 +169,11 @@ static int param_set_observe_only(const char *val, const struct kernel_param *kp
 	ret = kstrtobool(val, &v);
 	if (ret)
 		return ret;
+
+	if (!v && !active_tx_supported) {
+		pr_warn_ratelimited("observe_only=0 rejected: active packet generation is disabled in this build\n");
+		return -EOPNOTSUPP;
+	}
 
 	mutex_lock(&config_mutex);
 	if (!nf_preface_mode_combination_valid(v, READ_ONCE(inbound_synack))) {
@@ -454,7 +465,7 @@ static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 	unsigned int hh_len, tail_len;
 
 	odst = skb_dst(oskb);
-	if (!odst || !odst->dev) {
+	if (!odst || !odst->dev || !odst->output) {
 		*errp = -ENOENT;
 		return NULL;
 	}
@@ -489,7 +500,11 @@ static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 		return NULL;
 	}
 
-	skb->dev = dst->dev;
+	/*
+	 * Leave skb->dev NULL before dst_output() so ip_output()/ip6_output()
+	 * pass indev=NULL (locally originated) and assign skb->dev = dst->dev.
+	 */
+	skb->dev = NULL;
 	skb->ip_summed = CHECKSUM_NONE;
 	skb->priority = oskb->priority;
 	skb_copy_queue_mapping(skb, oskb);
@@ -1084,37 +1099,70 @@ static int stats_show(struct seq_file *m, void *v)
 		pl_len = pl->len;
 	rcu_read_unlock();
 
-	seq_printf(m, "version:                       %s\n", NF_PREFACE_VERSION);
-	seq_printf(m, "enabled:                       %u\n", (unsigned int)READ_ONCE(enabled));
-	seq_printf(m, "observe_only:                  %u\n", (unsigned int)READ_ONCE(observe_only));
-	seq_printf(m, "auto_mode:                     %u\n", (unsigned int)READ_ONCE(auto_mode));
-	seq_printf(m, "inbound_synack:                %u\n", (unsigned int)READ_ONCE(inbound_synack));
-	seq_printf(m, "skip_private:                  %u\n", (unsigned int)READ_ONCE(skip_private));
-	seq_printf(m, "enable_ipv4:                   %u\n", (unsigned int)READ_ONCE(enable_ipv4));
-	seq_printf(m, "enable_ipv6:                   %u\n", (unsigned int)READ_ONCE(enable_ipv6));
-	seq_printf(m, "oif:                           %s\n", oif[0] ? oif : "all-non-lo");
-	seq_printf(m, "ttl:                           %u\n", READ_ONCE(ttl));
-	seq_printf(m, "bad_csum:                      %u\n", (unsigned int)READ_ONCE(bad_csum));
-	seq_printf(m, "repeat:                        %u\n", READ_ONCE(repeat));
-	seq_printf(m, "ct_mark_bit:                   %u\n", ct_mark_bit);
-	seq_printf(m, "ct_mark_mask:                  0x%08x\n", ct_done_mask);
-	seq_printf(m, "fwmark:                        0x%08x\n", READ_ONCE(fwmark));
-	seq_printf(m, "payload_bytes:                 %u\n", pl_len);
-	seq_printf(m, "observed_v4_out_packets:       %llu\n", total.observed_v4_out_packets);
-	seq_printf(m, "observed_v4_in_synack_packets: %llu\n", total.observed_v4_in_synack_packets);
-	seq_printf(m, "observed_v6_out_packets:       %llu\n", total.observed_v6_out_packets);
-	seq_printf(m, "observed_v6_in_synack_packets: %llu\n", total.observed_v6_in_synack_packets);
-	seq_printf(m, "inject_v4_out_attempts:        %llu\n", total.inject_v4_out_attempts);
-	seq_printf(m, "inject_v4_out_success:         %llu\n", total.inject_v4_out_success);
-	seq_printf(m, "inject_v6_out_attempts:        %llu\n", total.inject_v6_out_attempts);
-	seq_printf(m, "inject_v6_out_success:         %llu\n", total.inject_v6_out_success);
-	seq_printf(m, "decoy_packets_sent:            %llu\n", total.decoy_packets_sent);
-	seq_printf(m, "skipped_done_packets:          %llu\n", total.skipped_done_packets);
-	seq_printf(m, "skipped_private_packets:       %llu\n", total.skipped_private_packets);
-	seq_printf(m, "skipped_oif_packets:           %llu\n", total.skipped_oif_packets);
-	seq_printf(m, "skipped_unsupported_packets:   %llu\n", total.skipped_unsupported_packets);
-	seq_printf(m, "alloc_errors:                  %llu\n", total.alloc_errors);
-	seq_printf(m, "tx_errors:                     %llu\n", total.tx_errors);
+	seq_printf(m, "version:                       %s\n",
+		   NF_PREFACE_VERSION);
+	seq_printf(m, "enabled:                       %u\n",
+		   (unsigned int)READ_ONCE(enabled));
+	seq_printf(m, "observe_only:                  %u\n",
+		   (unsigned int)READ_ONCE(observe_only));
+	seq_printf(m, "active_tx_compiled:            %u\n",
+		   (unsigned int)active_tx_supported);
+	seq_printf(m, "auto_mode:                     %u\n",
+		   (unsigned int)READ_ONCE(auto_mode));
+	seq_printf(m, "inbound_synack:                %u\n",
+		   (unsigned int)READ_ONCE(inbound_synack));
+	seq_printf(m, "skip_private:                  %u\n",
+		   (unsigned int)READ_ONCE(skip_private));
+	seq_printf(m, "enable_ipv4:                   %u\n",
+		   (unsigned int)READ_ONCE(enable_ipv4));
+	seq_printf(m, "enable_ipv6:                   %u\n",
+		   (unsigned int)READ_ONCE(enable_ipv6));
+	seq_printf(m, "oif:                           %s\n",
+		   oif[0] ? oif : "all-non-lo");
+	seq_printf(m, "ttl:                           %u\n",
+		   READ_ONCE(ttl));
+	seq_printf(m, "bad_csum:                      %u\n",
+		   (unsigned int)READ_ONCE(bad_csum));
+	seq_printf(m, "repeat:                        %u\n",
+		   READ_ONCE(repeat));
+	seq_printf(m, "ct_mark_bit:                   %u\n",
+		   ct_mark_bit);
+	seq_printf(m, "ct_mark_mask:                  0x%08x\n",
+		   ct_done_mask);
+	seq_printf(m, "fwmark:                        0x%08x\n",
+		   READ_ONCE(fwmark));
+	seq_printf(m, "payload_bytes:                 %u\n",
+		   pl_len);
+	seq_printf(m, "observed_v4_out_packets:       %llu\n",
+		   total.observed_v4_out_packets);
+	seq_printf(m, "observed_v4_in_synack_packets: %llu\n",
+		   total.observed_v4_in_synack_packets);
+	seq_printf(m, "observed_v6_out_packets:       %llu\n",
+		   total.observed_v6_out_packets);
+	seq_printf(m, "observed_v6_in_synack_packets: %llu\n",
+		   total.observed_v6_in_synack_packets);
+	seq_printf(m, "inject_v4_out_attempts:        %llu\n",
+		   total.inject_v4_out_attempts);
+	seq_printf(m, "inject_v4_out_success:         %llu\n",
+		   total.inject_v4_out_success);
+	seq_printf(m, "inject_v6_out_attempts:        %llu\n",
+		   total.inject_v6_out_attempts);
+	seq_printf(m, "inject_v6_out_success:         %llu\n",
+		   total.inject_v6_out_success);
+	seq_printf(m, "decoy_packets_sent:            %llu\n",
+		   total.decoy_packets_sent);
+	seq_printf(m, "skipped_done_packets:          %llu\n",
+		   total.skipped_done_packets);
+	seq_printf(m, "skipped_private_packets:       %llu\n",
+		   total.skipped_private_packets);
+	seq_printf(m, "skipped_oif_packets:           %llu\n",
+		   total.skipped_oif_packets);
+	seq_printf(m, "skipped_unsupported_packets:   %llu\n",
+		   total.skipped_unsupported_packets);
+	seq_printf(m, "alloc_errors:                  %llu\n",
+		   total.alloc_errors);
+	seq_printf(m, "tx_errors:                     %llu\n",
+		   total.tx_errors);
 	return 0;
 }
 
@@ -1244,6 +1292,11 @@ static int __init nf_preface_init(void)
 		pr_err("invalid repeat=%u (must be %u..%u)\n",
 		       repeat, NF_PREFACE_REPEAT_MIN, NF_PREFACE_REPEAT_MAX);
 		return -EINVAL;
+	}
+
+	if (!observe_only && !active_tx_supported) {
+		pr_err("observe_only=0 rejected: active packet generation is disabled in this build\n");
+		return -EOPNOTSUPP;
 	}
 
 	if (!nf_preface_mode_combination_valid(observe_only, inbound_synack)) {

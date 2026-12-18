@@ -10,7 +10,7 @@ state.
 | Parameter | Default | Runtime Writable | Validation / Semantics |
 |---|---|:---:|---|
 | `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = hook exits immediately on first check. |
-| `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). `0` = opt-in active outbound synthetic packet mode. Rejected with `-EOPNOTSUPP` if `inbound_synack=1`. |
+| `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). Setting `0` is rejected with `-EOPNOTSUPP` in default builds unless compiled with `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` (and always rejected if `inbound_synack=1`). |
 | `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows automatically; `0` = match only packets with `skb->mark == fwmark`. |
 | `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`. Rejected with `-EOPNOTSUPP` when `observe_only=0`. |
 | `skip_private` | `1` (`true`) | Yes (`0644`) | `1` = skip RFC 1918, CGNAT (`100.64.0.0/10`), link-local, ULA, documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), benchmarking, discard, and local NAT64 destinations. Note: loopback, unspecified, multicast, and broadcast are **always** skipped even when `skip_private=0`. |

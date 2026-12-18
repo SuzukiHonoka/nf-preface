@@ -6,10 +6,9 @@ isolated environments.
 
 > **Conservative defaults (v0.2.1+):** `nf_preface` loads **disabled**
 > (`enabled=0`) and defaults to **read-only passive observation**
-> (`observe_only=1`). It does not modify traffic or conntrack state until
-> explicitly enabled and configured. Active synthetic packet generation
-> (`observe_only=0`) should only be tested in isolated, authorized lab/VM
-> environments.
+> (`observe_only=1`). Active packet generation (`observe_only=0`) is disabled
+> in default builds (`-EOPNOTSUPP`) unless explicitly compiled with
+> `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` for isolated, authorized lab/VM testing.
 
 ---
 

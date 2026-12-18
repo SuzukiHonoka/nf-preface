@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly debug-kernel & matrix validation (Sundays at 04:00 UTC)
+    # Weekly regression and debug-kernel validation (Sundays at 04:00 UTC)
     - cron: '0 4 * * 0'
   workflow_dispatch:
 
@@ -19,15 +19,20 @@ concurrency:
 
 jobs:
   style:
-    name: Coding style & shell lint
+    name: Coding style, actionlint & shellcheck
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install tools
+      - name: Install lint tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck linux-headers-$(uname -r)
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Validate workflows with actionlint
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash -s -- 1.7.7 /tmp
+          /tmp/actionlint -verbose
 
       - name: Check version consistency
         run: |
@@ -44,19 +49,13 @@ jobs:
 
       - name: Checkpatch
         run: |
-          if [ -x "/lib/modules/$(uname -r)/build/scripts/checkpatch.pl" ]; then
-            /lib/modules/$(uname -r)/build/scripts/checkpatch.pl \
-              --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
-              --file nf_preface.c nf_preface_logic.h tests/kunit/nf_preface_test.c
-          else
-            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl -o /tmp/checkpatch.pl
-            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/spelling.txt -o /tmp/spelling.txt
-            curl -fsSL https://raw.githubusercontent.com/torvalds/linux/master/scripts/const_structs.checkpatch -o /tmp/const_structs.checkpatch
-            chmod +x /tmp/checkpatch.pl
-            /tmp/checkpatch.pl \
-              --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
-              --file nf_preface.c nf_preface_logic.h tests/kunit/nf_preface_test.c
-          fi
+          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/checkpatch.pl -o /tmp/checkpatch.pl
+          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/spelling.txt -o /tmp/spelling.txt
+          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/const_structs.checkpatch -o /tmp/const_structs.checkpatch
+          chmod +x /tmp/checkpatch.pl
+          /tmp/checkpatch.pl \
+            --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
+            --file nf_preface.c nf_preface_logic.h tests/kunit/nf_preface_test.c
 
   unit-tests:
     name: Host unit tests (GCC + Clang ASan/UBSan)
@@ -78,66 +77,45 @@ jobs:
           make test-unit HOST_CC=clang HOST_CFLAGS="-std=c11 -Wall -Wextra -Werror -Wpedantic -O2 -fsanitize=address,undefined"
 
   build-gcc:
-    name: GCC kernel module build
+    name: GCC distro kernel build & Sparse
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install kernel headers and GCC
+      - name: Install kernel headers, GCC and Sparse
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential linux-headers-$(uname -r)
+          sudo apt-get install -y --no-install-recommends build-essential sparse "linux-headers-$(uname -r)"
 
-      - name: Build module with W=1
+      - name: Build module with GCC (W=1)
         run: |
           make check
           make clean
 
-  build-clang:
-    name: Clang/LLVM kernel module build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Install kernel headers and LLVM toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang lld llvm linux-headers-$(uname -r)
-
-      - name: Build module with Clang (W=1)
-        run: |
-          make check KBUILD_EXTRA_ARGS="CC=clang"
-          make clean
-
-  sparse:
-    name: Sparse static analysis
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Install kernel headers and Sparse
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential sparse linux-headers-$(uname -r)
-
-      - name: Run Sparse (C=2 W=1)
+      - name: Static analysis with Sparse (C=2 W=1)
         run: |
           make sparse
           make clean
 
   kernel-matrix:
-    name: Kernel compatibility matrix (${{ matrix.kver }}, ${{ matrix.cfg }})
+    name: Kernel matrix (${{ matrix.kver }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
           - kver: "6.6.68"
+            toolchain: "gcc"
             cfg: "ipv6"
           - kver: "6.12.10"
+            toolchain: "gcc"
             cfg: "ipv6"
           - kver: "6.12.10"
+            toolchain: "gcc"
             cfg: "ipv4-only"
+          - kver: "6.12.10"
+            toolchain: "clang"
+            cfg: "ipv6"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -145,17 +123,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils build-essential
+            bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
+            build-essential clang lld llvm
 
-      - name: Prepare kernel headers (${{ matrix.kver }}, ${{ matrix.cfg }})
+      - name: Prepare kernel headers (${{ matrix.kver }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
         run: |
-          MAJOR="${{ matrix.kver }}"
-          MAJOR="${MAJOR%%.*}"
-          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${{ matrix.kver }}.tar.xz" \
-            -o "/tmp/linux-${{ matrix.kver }}.tar.xz"
-          tar -xf "/tmp/linux-${{ matrix.kver }}.tar.xz" -C /tmp
-          cd "/tmp/linux-${{ matrix.kver }}"
-          make defconfig
+          KVER="${{ matrix.kver }}"
+          MAJOR="${KVER%%.*}"
+          LLVM_ARG=""
+          if [ "${{ matrix.toolchain }}" = "clang" ]; then
+            LLVM_ARG="LLVM=1"
+          fi
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${KVER}.tar.xz" \
+            -o "/tmp/linux-${KVER}.tar.xz"
+          tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
+          cd "/tmp/linux-${KVER}"
+          make ${LLVM_ARG} defconfig
           ./scripts/config --enable CONFIG_MODULES
           ./scripts/config --enable CONFIG_NETFILTER
           ./scripts/config --enable CONFIG_NF_CONNTRACK
@@ -167,17 +150,21 @@ jobs:
           else
             ./scripts/config --enable CONFIG_IPV6
           fi
-          make olddefconfig
-          make -j"$(nproc)" modules_prepare
+          make ${LLVM_ARG} olddefconfig
+          make ${LLVM_ARG} -j"$(nproc)" modules_prepare
 
       - name: Build module and KUnit tests against Linux ${{ matrix.kver }}
         run: |
           KDIR="/tmp/linux-${{ matrix.kver }}"
-          make KDIR="$KDIR" W=1 modules
-          make -C "$KDIR" M="${PWD}/tests/kunit" W=1 modules
+          LLVM_ARG=""
+          if [ "${{ matrix.toolchain }}" = "clang" ]; then
+            LLVM_ARG="LLVM=1"
+          fi
+          make KDIR="$KDIR" KBUILD_EXTRA_ARGS="${LLVM_ARG}" check
+          make -C "$KDIR" M="${PWD}/tests/kunit" ${LLVM_ARG} W=1 modules
 
   dkms:
-    name: DKMS packaging validation
+    name: DKMS lifecycle validation
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -185,9 +172,9 @@ jobs:
       - name: Install DKMS and kernel headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dkms build-essential linux-headers-$(uname -r)
+          sudo apt-get install -y --no-install-recommends dkms build-essential "linux-headers-$(uname -r)"
 
-      - name: Verify DKMS add/build/remove lifecycle
+      - name: Verify DKMS add/build/install/remove lifecycle
         run: |
           VER="$(awk -F'"' '/^PACKAGE_VERSION=/ {print $2}' dkms.conf)"
           SRC_DIR="/usr/src/nf-preface-${VER}"
@@ -195,67 +182,130 @@ jobs:
           sudo cp Makefile Kbuild dkms.conf nf_preface.c nf_preface_logic.h "${SRC_DIR}/"
           sudo dkms add -m nf-preface -v "${VER}"
           sudo dkms build -m nf-preface -v "${VER}"
+          sudo dkms install -m nf-preface -v "${VER}"
           sudo dkms status -m nf-preface -v "${VER}"
           sudo dkms remove -m nf-preface -v "${VER}" --all
           sudo rm -rf "${SRC_DIR}"
 
   vm-integration:
-    name: Isolated VM regression tests
+    name: Isolated VM (KUnit, integration & benchmark)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install QEMU and virtme-ng
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential linux-headers-$(uname -r) linux-image-$(uname -r) \
-            qemu-system-x86 python3-pip iproute2 nftables
-          pip3 install --break-system-packages virtme-ng
-
-      - name: Build module
-        run: make check
-
-      - name: Run isolated VM regression suite
-        run: |
-          vng --run "/boot/vmlinuz-$(uname -r)" --memory 1G --cpus 2 -- \
-            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"
-
-  debug-kernel:
-    name: Scheduled KASAN/UBSAN/lockdep debug kernel run
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Install dependencies
+      - name: Install QEMU, virtme-ng and net tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
-            build-essential qemu-system-x86 python3-pip iproute2 nftables
+            build-essential qemu-system-x86 python3-pip iproute2 nftables \
+            iperf3 sysstat ethtool kmod
           pip3 install --break-system-packages virtme-ng
 
-      - name: Build debug kernel (KASAN/UBSAN/lockdep/kmemleak) and test in VM
+      - name: Build minimal Linux 6.12.10 VM kernel and modules
         run: |
           KVER="6.12.10"
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" \
             -o "/tmp/linux-${KVER}.tar.xz"
           tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
           cd "/tmp/linux-${KVER}"
-          vng --kconfig --kconfig-opts CONFIG_NETFILTER=y \
-            --kconfig-opts CONFIG_NF_CONNTRACK=y \
-            --kconfig-opts CONFIG_NF_CONNTRACK_MARK=y \
-            --kconfig-opts CONFIG_NF_TABLES=y \
-            --kconfig-opts CONFIG_NFT_CT=y \
-            --kconfig-opts CONFIG_KASAN=y \
-            --kconfig-opts CONFIG_UBSAN=y \
-            --kconfig-opts CONFIG_PROVE_LOCKING=y \
-            --kconfig-opts CONFIG_DEBUG_PREEMPT=y \
-            --kconfig-opts CONFIG_DEBUG_KMEMLEAK=y \
-            --kconfig-opts CONFIG_KUNIT=y
+          vng --kconfig
+          ./scripts/config --enable CONFIG_MODULES
+          ./scripts/config --enable CONFIG_MODULE_UNLOAD
+          ./scripts/config --enable CONFIG_NET_NS
+          ./scripts/config --enable CONFIG_VETH
+          ./scripts/config --enable CONFIG_IPV6
+          ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NF_CONNTRACK
+          ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
+          ./scripts/config --enable CONFIG_NF_CONNTRACK_EVENTS
+          ./scripts/config --enable CONFIG_NF_NAT
+          ./scripts/config --enable CONFIG_NF_TABLES
+          ./scripts/config --enable CONFIG_NF_TABLES_INET
+          ./scripts/config --enable CONFIG_NF_TABLES_IPV4
+          ./scripts/config --enable CONFIG_NF_TABLES_IPV6
+          ./scripts/config --enable CONFIG_NFT_CT
+          ./scripts/config --enable CONFIG_NFT_NAT
+          ./scripts/config --enable CONFIG_NFT_MASQ
+          ./scripts/config --enable CONFIG_PROC_FS
+          ./scripts/config --enable CONFIG_KUNIT
+          make olddefconfig
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
-          make KDIR="/tmp/linux-${KVER}" W=1 modules
-          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --memory 2G --cpus 2 -- \
-            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"
+          make KDIR="/tmp/linux-${KVER}" check
+          make -C "/tmp/linux-${KVER}" M="${PWD}/tests/kunit" W=1 modules
+
+      - name: Run KUnit, isolated VM integration suite, and benchmark
+        run: |
+          KVER="6.12.10"
+          ls -la /dev/kvm || true
+          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 2G --cpus 2 -- \
+            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh && SELF_TEST_NETNS=1 DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh"
+
+  debug-kernel:
+    name: Debug kernel (${{ matrix.profile }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - kasan-ubsan-lockdep-kmemleak
+          - kcsan-ubsan-lockdep
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build and VM dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
+            build-essential qemu-system-x86 python3-pip iproute2 nftables kmod
+          pip3 install --break-system-packages virtme-ng
+
+      - name: Build Linux 6.12.10 debug kernel (${{ matrix.profile }}) and run tests
+        run: |
+          KVER="6.12.10"
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" \
+            -o "/tmp/linux-${KVER}.tar.xz"
+          tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
+          cd "/tmp/linux-${KVER}"
+          vng --kconfig
+          ./scripts/config --enable CONFIG_MODULES
+          ./scripts/config --enable CONFIG_MODULE_UNLOAD
+          ./scripts/config --enable CONFIG_NET_NS
+          ./scripts/config --enable CONFIG_VETH
+          ./scripts/config --enable CONFIG_IPV6
+          ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NF_CONNTRACK
+          ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
+          ./scripts/config --enable CONFIG_NF_CONNTRACK_EVENTS
+          ./scripts/config --enable CONFIG_NF_NAT
+          ./scripts/config --enable CONFIG_NF_TABLES
+          ./scripts/config --enable CONFIG_NF_TABLES_INET
+          ./scripts/config --enable CONFIG_NF_TABLES_IPV4
+          ./scripts/config --enable CONFIG_NF_TABLES_IPV6
+          ./scripts/config --enable CONFIG_NFT_CT
+          ./scripts/config --enable CONFIG_NFT_NAT
+          ./scripts/config --enable CONFIG_NFT_MASQ
+          ./scripts/config --enable CONFIG_PROC_FS
+          ./scripts/config --enable CONFIG_DEBUG_FS
+          ./scripts/config --enable CONFIG_KUNIT
+          ./scripts/config --enable CONFIG_UBSAN
+          ./scripts/config --enable CONFIG_PROVE_LOCKING
+          ./scripts/config --enable CONFIG_DEBUG_PREEMPT
+          if [ "${{ matrix.profile }}" = "kasan-ubsan-lockdep-kmemleak" ]; then
+            ./scripts/config --enable CONFIG_KASAN
+            ./scripts/config --enable CONFIG_KASAN_INLINE
+            ./scripts/config --enable CONFIG_DEBUG_KMEMLEAK
+          else
+            ./scripts/config --enable CONFIG_KCSAN
+          fi
+          make olddefconfig
+          make -j"$(nproc)" bzImage modules
+          cd "${GITHUB_WORKSPACE}"
+          make KDIR="/tmp/linux-${KVER}" check
+          make -C "/tmp/linux-${KVER}" M="${PWD}/tests/kunit" W=1 modules
+          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 2G --cpus 2 -- \
+            bash -lc "cd '${PWD}' && mount -t debugfs none /sys/kernel/debug 2>/dev/null || true && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"

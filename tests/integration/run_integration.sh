@@ -19,6 +19,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 MODULE_PATH="${MODULE_PATH:-./nf_preface.ko}"
+KUNIT_MODULE_PATH="${KUNIT_MODULE_PATH:-./tests/kunit/nf_preface_test.ko}"
+
 if [[ ! -f "$MODULE_PATH" ]]; then
 	echo "ERROR: Module not found at $MODULE_PATH (run 'make' first)." >&2
 	exit 1
@@ -27,6 +29,7 @@ fi
 NS_CLIENT="nfp_client"
 NS_SERVER="nfp_server"
 NFT_TABLE="nfp_test_fw"
+NFT_NAT_TABLE="nfp_test_nat"
 SERVER_PID=""
 DMESG_START_LINE="$(dmesg | wc -l)"
 
@@ -37,10 +40,12 @@ cleanup() {
 	set +e
 	[[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
 	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+	nft delete table ip "$NFT_NAT_TABLE" 2>/dev/null || true
 	ip netns del "$NS_CLIENT" 2>/dev/null || true
 	ip netns del "$NS_SERVER" 2>/dev/null || true
 	ip link del veth_c_r 2>/dev/null || true
 	ip link del veth_s_r 2>/dev/null || true
+	rmmod nf_preface_test 2>/dev/null || true
 	rmmod nf_preface 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -57,9 +62,49 @@ assert_rejected() {
 check_dmesg_clean() {
 	local new_logs
 	new_logs="$(dmesg | tail -n +"$((DMESG_START_LINE + 1))")"
-	if printf '%s\n' "$new_logs" | grep -Eqi 'BUG:|WARNING:|KASAN:|KCSAN:|UBSAN:|Call Trace:|general protection fault|lockdep|kmemleak'; then
+	if grep -Eqi 'BUG:|WARNING:|KASAN:|KCSAN:|UBSAN:|Call Trace:|general protection fault|lockdep|kmemleak' <<< "$new_logs"; then
 		printf '%s\n' "$new_logs" >&2
 		fail "Kernel warning or sanitizer splat detected in dmesg"
+	fi
+	log "PASS: dmesg clean of kernel warnings/sanitizers"
+}
+
+check_kmemleak() {
+	if [[ -w /sys/kernel/debug/kmemleak ]]; then
+		log "Triggering kmemleak scan"
+		echo clear > /sys/kernel/debug/kmemleak
+		sleep 1
+		echo scan > /sys/kernel/debug/kmemleak
+		sleep 1
+		echo scan > /sys/kernel/debug/kmemleak
+		local leaks
+		leaks="$(cat /sys/kernel/debug/kmemleak)"
+		if grep -q 'nf_preface' <<< "$leaks"; then
+			printf '%s\n' "$leaks" >&2
+			fail "kmemleak reported leak referencing nf_preface"
+		fi
+		log "PASS: kmemleak reports zero nf_preface leaks"
+	fi
+}
+
+run_kunit_if_present() {
+	if [[ -f "$KUNIT_MODULE_PATH" ]]; then
+		log "Running KUnit module: $KUNIT_MODULE_PATH"
+		local before_kunit after_kunit
+		before_kunit="$(dmesg | wc -l)"
+		insmod "$KUNIT_MODULE_PATH"
+		rmmod nf_preface_test
+		after_kunit="$(dmesg | tail -n +"$((before_kunit + 1))")"
+		printf '%s\n' "$after_kunit" | grep -E 'KTAP|nf_preface|ok |not ok' || true
+		if grep -q 'not ok' <<< "$after_kunit"; then
+			fail "KUnit reported test failure"
+		fi
+		if ! grep -q '# nf_preface: pass:' <<< "$after_kunit"; then
+			fail "KUnit summary line for nf_preface not found in dmesg"
+		fi
+		log "PASS: KUnit suite executed cleanly"
+	else
+		log "SKIP: KUnit module not found at $KUNIT_MODULE_PATH"
 	fi
 }
 
@@ -72,7 +117,6 @@ setup_topology() {
 	ip netns add "$NS_CLIENT"
 	ip netns add "$NS_SERVER"
 
-	# Client <-> Router (RFC1918 private)
 	ip link add veth_c type veth peer name veth_c_r
 	ip link set veth_c netns "$NS_CLIENT"
 	ip link set veth_c_r up
@@ -85,7 +129,6 @@ setup_topology() {
 	ip -n "$NS_CLIENT" route add default via 10.200.1.1
 	ip -n "$NS_CLIENT" -6 route add default via fd00:200:1::1 2>/dev/null || true
 
-	# Router <-> Server (RFC1918 private + isolated lab non-private test subnet)
 	ip link add veth_s type veth peer name veth_s_r
 	ip link set veth_s netns "$NS_SERVER"
 	ip link set veth_s_r up
@@ -162,18 +205,22 @@ test_parameter_validation() {
 	assert_rejected "repeat = 5" insmod "$MODULE_PATH" repeat=5
 	assert_rejected "ct_mark_bit = 32" insmod "$MODULE_PATH" ct_mark_bit=32
 	assert_rejected "oif = lo" insmod "$MODULE_PATH" oif=lo
+	assert_rejected "active observe_only=0 in default build" insmod "$MODULE_PATH" observe_only=0
 	assert_rejected "active inbound_synack" insmod "$MODULE_PATH" observe_only=0 inbound_synack=1
 
 	log "Loading module with conservative defaults"
 	insmod "$MODULE_PATH"
 	grep -q '^enabled:.*0$' /proc/nf_preface/stats || fail "enabled should default to 0"
 	grep -q '^observe_only:.*1$' /proc/nf_preface/stats || fail "observe_only should default to 1"
+	grep -q '^active_tx_compiled:.*0$' /proc/nf_preface/stats || fail "active_tx_compiled should be 0 in default build"
 	grep -q '^inbound_synack:.*0$' /proc/nf_preface/stats || fail "inbound_synack should default to 0"
 
 	log "Testing runtime parameter rejection"
 	assert_rejected "runtime ttl=999" bash -c 'echo 999 > /sys/module/nf_preface/parameters/ttl'
 	assert_rejected "runtime repeat=0" bash -c 'echo 0 > /sys/module/nf_preface/parameters/repeat'
 	assert_rejected "runtime repeat=9" bash -c 'echo 9 > /sys/module/nf_preface/parameters/repeat'
+	assert_rejected "runtime observe_only=0 in default build" \
+		bash -c 'echo 0 > /sys/module/nf_preface/parameters/observe_only'
 
 	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
 	assert_rejected "runtime observe_only=0 while inbound_synack=1" \
@@ -192,10 +239,12 @@ test_networking_and_firewall() {
 	verify_tcp_transfer 4 10.200.2.2 19001
 	verify_tcp_transfer 6 fd00:200:2::2 19002 || log "IPv6 transfer skipped/unavailable"
 
-	log "Testing passive observation mode (enabled=1 observe_only=1 skip_private=0)"
+	log "Testing passive observation mode (enabled=1 observe_only=1 skip_private=0 inbound_synack=1)"
 	echo 0 > /sys/module/nf_preface/parameters/skip_private
+	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
 	echo 1 > /sys/module/nf_preface/parameters/enabled
 	verify_tcp_transfer 4 10.200.2.2 19003
+	verify_tcp_transfer 6 fd00:200:2::2 19005 || true
 	local obs_v4
 	obs_v4="$(awk '/^observed_v4_out_packets:/ {print $2}' /proc/nf_preface/stats)"
 	[[ "${obs_v4:-0}" -gt 0 ]] || fail "Expected observed_v4_out_packets > 0 in passive mode"
@@ -210,8 +259,18 @@ test_networking_and_firewall() {
 	[[ "$priv_after" -gt "$priv_before" ]] || fail "Expected skipped_private_packets to increase"
 	log "PASS: private traffic skipped (${priv_before} -> ${priv_after})"
 
-	log "Testing firewall policy enforcement (nftables postrouting drop must NOT be bypassed)"
+	log "Testing NAT (nftables masquerade) and firewall policy coexistence"
 	if command -v nft >/dev/null 2>&1; then
+		if nft add table ip "$NFT_NAT_TABLE" 2>/dev/null; then
+			nft "add chain ip $NFT_NAT_TABLE post { type nat hook postrouting priority srcnat; policy accept; }"
+			nft "add rule ip $NFT_NAT_TABLE post oifname \"veth_s_r\" masquerade"
+			verify_tcp_transfer 4 10.200.2.2 19006
+			nft delete table ip "$NFT_NAT_TABLE"
+			log "PASS: TCP integrity preserved under nftables masquerade NAT"
+		else
+			log "SKIP: nftables NAT unavailable in kernel config"
+		fi
+
 		nft add table inet "$NFT_TABLE"
 		nft "add chain inet $NFT_TABLE post { type filter hook postrouting priority 2147483647; policy accept; }"
 		nft "add rule inet $NFT_TABLE post ip daddr 10.200.2.2 tcp dport 19099 drop"
@@ -235,10 +294,32 @@ except Exception:
 	fi
 }
 
+test_concurrent_config_and_traffic() {
+	log "Testing concurrent runtime config changes and /proc reads under active TCP traffic"
+	(
+		for _ in $(seq 1 20); do
+			echo 0 > /sys/module/nf_preface/parameters/skip_private
+			echo 1 > /sys/module/nf_preface/parameters/skip_private
+			echo 1 > /sys/module/nf_preface/parameters/inbound_synack
+			echo 0 > /sys/module/nf_preface/parameters/inbound_synack
+			echo 4 > /sys/module/nf_preface/parameters/ttl
+			echo 3 > /sys/module/nf_preface/parameters/ttl
+			printf 'SSH-2.0-ConcurrentTest\r\n' > /proc/nf_preface/payload
+			cat /proc/nf_preface/stats >/dev/null
+		done
+	) &
+	local cfg_pid=$!
+
+	verify_tcp_transfer 4 10.200.2.2 19010
+	verify_tcp_transfer 4 10.200.2.2 19011
+	wait "$cfg_pid"
+	log "PASS: concurrent config updates and TCP traffic completed without errors"
+}
+
 test_reload_stress() {
 	log "Testing repeated load/unload lifecycle (10 iterations)"
 	rmmod nf_preface
-	for i in $(seq 1 10); do
+	for _ in $(seq 1 10); do
 		insmod "$MODULE_PATH" enabled=1 observe_only=1
 		cat /proc/nf_preface/stats >/dev/null
 		rmmod nf_preface
@@ -246,9 +327,12 @@ test_reload_stress() {
 	log "PASS: 10 load/unload cycles completed cleanly"
 }
 
+run_kunit_if_present
 setup_topology
 test_parameter_validation
 test_networking_and_firewall
+test_concurrent_config_and_traffic
 test_reload_stress
+check_kmemleak
 check_dmesg_clean
 log "ALL ISOLATED VM INTEGRATION TESTS PASSED"
