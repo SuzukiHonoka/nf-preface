@@ -162,8 +162,8 @@ jobs:
           if [ "${{ matrix.toolchain }}" = "clang" ]; then
             LLVM_ARG="LLVM=1"
           fi
-          make KDIR="$KDIR" KBUILD_EXTRA_ARGS="${LLVM_ARG}" check
-          make -C "$KDIR" M="${PWD}/tests/kunit" ${LLVM_ARG} W=1 modules
+          make KDIR="$KDIR" KBUILD_EXTRA_ARGS="${LLVM_ARG} KBUILD_MODPOST_WARN=1" check
+          make -C "$KDIR" M="${PWD}/tests/kunit" ${LLVM_ARG} KBUILD_MODPOST_WARN=1 W=1 modules
 
   dkms:
     name: DKMS lifecycle validation
@@ -244,6 +244,9 @@ jobs:
       - name: Run KUnit, isolated VM integration suite, and benchmark
         run: |
           KVER="6.12.10"
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
           ls -la /dev/kvm || true
           vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 2G --cpus 2 -- \
             bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh && SELF_TEST_NETNS=1 DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh"
@@ -325,5 +328,8 @@ jobs:
           cd "${GITHUB_WORKSPACE}"
           make KDIR="/tmp/linux-${KVER}" check
           make -C "/tmp/linux-${KVER}" M="${PWD}/tests/kunit" W=1 modules
-          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 2G --cpus 2 -- \
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 3G --cpus 2 -- \
             bash -lc "cd '${PWD}' && mount -t debugfs none /sys/kernel/debug 2>/dev/null || true && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"

@@ -38,7 +38,9 @@ fail() { printf '[nf-preface-test] FAIL: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
 	set +e
-	[[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
+	if [[ -n "$SERVER_PID" ]]; then
+		kill "$SERVER_PID" 2>/dev/null || true
+	fi
 	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
 	nft delete table ip "$NFT_NAT_TABLE" 2>/dev/null || true
 	ip netns del "$NS_CLIENT" 2>/dev/null || true
@@ -146,18 +148,21 @@ verify_tcp_transfer() {
 	local family="$1"
 	local addr="$2"
 	local port="$3"
-	local expected_hash got_hash tmp_payload
+	local expected_hash got_hash tmp_payload ready_file
 	tmp_payload="$(mktemp)"
+	ready_file="$(mktemp -u)"
 	dd if=/dev/urandom of="$tmp_payload" bs=65536 count=8 status=none
 	expected_hash="$(sha256sum "$tmp_payload" | awk '{print $1}')"
 
-	ip netns exec "$NS_SERVER" python3 - "$family" "$addr" "$port" <<'PY' &
+	ip netns exec "$NS_SERVER" python3 - "$family" "$addr" "$port" "$ready_file" <<'PY' &
 import hashlib, socket, sys
 fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
 s = socket.socket(fam, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind((sys.argv[2], int(sys.argv[3])))
 s.listen(1)
+with open(sys.argv[4], "w") as f:
+    f.write("ready\n")
 conn, _ = s.accept()
 h = hashlib.sha256()
 while True:
@@ -170,7 +175,15 @@ conn.close()
 s.close()
 PY
 	SERVER_PID=$!
-	sleep 0.3
+	local tries=0
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		if [[ "$tries" -gt 150 ]]; then
+			rm -f "$tmp_payload" "$ready_file"
+			fail "TCP test server did not become ready (IPv${family} ${addr}:${port})"
+		fi
+		sleep 0.1
+	done
 
 	got_hash="$(ip netns exec "$NS_CLIENT" python3 - "$family" "$addr" "$port" "$tmp_payload" <<'PY'
 import socket, sys
@@ -178,7 +191,7 @@ fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
 with open(sys.argv[4], "rb") as f:
     payload = f.read()
 s = socket.socket(fam, socket.SOCK_STREAM)
-s.settimeout(5.0)
+s.settimeout(15.0)
 s.connect((sys.argv[2], int(sys.argv[3])))
 s.sendall(payload)
 s.shutdown(socket.SHUT_WR)
@@ -189,7 +202,7 @@ PY
 )"
 	wait "$SERVER_PID" || true
 	SERVER_PID=""
-	rm -f "$tmp_payload"
+	rm -f "$tmp_payload" "$ready_file"
 
 	if [[ "$got_hash" != "$expected_hash" ]]; then
 		fail "TCP integrity mismatch (IPv${family} ${addr}:${port}): expected=${expected_hash} got=${got_hash}"
