@@ -16,16 +16,17 @@ isolated environments.
 
 | Property | Status | Details |
 |---|---|---|
-| Ordinary SKBs untouched | **Guaranteed by code** | Headers are read via read-only `skb_header_pointer()`; ordinary SKBs are never modified, linearized, or stolen. |
-| Normal Netfilter policy enforcement | **Guaranteed by code** | Every ordinary packet returns `NF_ACCEPT`. Opt-in synthetic packets use `dst_output()` with `IP_CT_UNTRACKED`, so `POST_ROUTING` firewall/SELinux hooks apply. Active post-`SYN+ACK` injection (`state->okfn()` + `NF_STOLEN`) was removed. |
+| Ordinary SKBs untouched | **Verified (code + Linux 6.12 VM)** | Headers are read via read-only `skb_header_pointer()`; ordinary SKBs are never modified, linearized, or stolen. IPv4/IPv6 SHA-256 TCP integrity verified in CI VM. |
+| Normal Netfilter policy enforcement | **Verified (code + Linux 6.12 VM)** | Every ordinary packet returns `NF_ACCEPT`. Verified `nftables` `postrouting` drop at `INT_MAX` priority and `masquerade` NAT coexistence in CI VM. Active post-`SYN+ACK` injection (`state->okfn()` + `NF_STOLEN`) was removed. |
 | Unrelated flow & conntrack isolation | **Guaranteed by code** | `ct->mark` is never modified in passive mode or on non-TCP, private/non-unicast, wrong-`oif`, or unconfirmed flows. |
-| Parameter validation & range safety | **Tested (unit tests)** | Load-time and runtime `module_param_cb` validators reject invalid `preset`, `ttl`, `repeat`, `ct_mark_bit`, `oif`, and unsupported mode combinations. |
-| Address classification & TCP bounds | **Tested (141 host assertions)** | Boundary tests cover RFC 1918, CGNAT, loopback, link-local, ULA, multicast, TEST-NET-1/2/3, and malformed TCP `doff`/truncated packets. |
-| Hardware offloads (TSO/GSO/GRO/TX-csum) | **Design property (VM/NIC test pending)** | Ordinary SKBs are not linearized or mutated; opt-in synthetic packets use `CHECKSUM_NONE`. Validate on target NICs with `ethtool -k` and `scripts/benchmark.sh`. |
-| Netfilter flowtable coexistence | **Assumption (VM test pending)** | Hook runs on early packets before flowtable offload; verify on target kernels with `nft flow offload`. |
-| Performance overhead | **Unmeasured on v0.2.1** | No nanosecond claim is made without measurements. Run `scripts/benchmark.sh` on target hardware. See [docs/benchmarks.md](docs/benchmarks.md). |
-| Active-mode TCP stream safety | **Conditional limitation** | Original TCP segments are untouched, **but** in active mode (`observe_only=0`), if a synthetic packet with valid checksum (`bad_csum=0`) reaches the peer (path ≤ `ttl` hops or `ttl=0`), the peer will accept the synthetic bytes and corrupt the TCP stream. |
-| Payload validation | **Arbitrary opaque bytes** | `/proc/nf_preface/payload` stores arbitrary bytes (`1..1400`); the kernel module performs no protocol grammar validation. |
+| Parameter validation & range safety | **Verified (unit + KUnit + VM)** | Load-time and runtime `module_param_cb` validators reject invalid `preset`, `ttl`, `repeat`, `ct_mark_bit`, `oif`, and active mode (`observe_only=0`) in default builds. |
+| Address classification & TCP bounds | **Verified (141 host + 4 KUnit tests)** | Boundary tests cover RFC 1918, CGNAT, loopback, link-local, ULA, multicast, TEST-NET-1/2/3, and malformed TCP `doff`/truncated packets. |
+| Memory safety, locking & concurrency | **Verified in Linux 6.12 VM (CI)** | Zero KASAN, UBSAN, lockdep, `DEBUG_PREEMPT`, `kmemleak`, or `nf_preface` KCSAN errors across integration, concurrent config/traffic stress, and 10 load/unload cycles. |
+| Hardware offloads (TSO/GSO/GRO/TX-csum) | **Design property (bare-metal NIC test pending)** | Ordinary SKBs are not linearized or mutated. Validate on target physical NICs with `ethtool -k` and `scripts/benchmark.sh`. |
+| Netfilter flowtable coexistence | **Assumption (unverified)** | Hook runs on `POST_ROUTING`; explicit `nft flow offload` regression testing is still pending. |
+| Performance overhead | **Measured in Linux 6.12 VM (bare-metal pending)** | Isolated `veth` KVM benchmark: `71.247 Gbps` unloaded (no conntrack) vs `63.838 Gbps` loaded-disabled (conntrack active via `nf_ct_netns_get`) vs `63.623 Gbps` passive observation (~0.3% delta over loaded-disabled). See [docs/benchmarks.md](docs/benchmarks.md). |
+| Active packet generation (`observe_only=0`) | **Disabled in default builds (`-EOPNOTSUPP`)** | Unverified at runtime; requires explicit compile-time `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` opt-in for isolated lab use. If a valid-checksum synthetic packet reaches a peer within `ttl` hops, it will corrupt the TCP stream. |
+| Payload validation | **Arbitrary opaque bytes** | `/proc/nf_preface/payload` (`0600`, `CAP_NET_ADMIN`) stores arbitrary bytes (`1..1400`); no kernel-side protocol grammar validation is performed. |
 
 ---
 

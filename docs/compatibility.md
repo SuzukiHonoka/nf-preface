@@ -16,31 +16,33 @@ Optional kernel options handled cleanly at compile time:
 - `CONFIG_NF_CONNTRACK_EVENTS=y` (when disabled, `nf_conntrack_event_cache()` is a no-op)
 - `CONFIG_XFRM=y` (when disabled, `dst_xfrm()` returns `NULL`)
 
-## Target Kernel Compatibility Matrix
+## Target vs. Verified Kernel Compatibility Matrix
 
-> **Note:** Status below distinguishes *target support* from *verified builds*.
-> Automated builds across Linux 6.6 and 6.12 (both IPv6-enabled and IPv4-only)
-> are configured in `.github/workflows/ci.yml`. No version-specific `#if LINUX_VERSION_CODE`
-> conditionals are used; all APIs used (`proc_ops`, `u64_stats_t`,
+> **Verification boundary:** Entries marked **Verified (CI)** were actually
+> compiled and/or executed in GitHub Actions CI. Entries marked **Intended /
+> Unverified** rely on the same upstream kernel APIs (`proc_ops`, `u64_stats_t`,
 > `u64_stats_fetch_begin`, `try_cmpxchg`, `struct_size`, `sysfs_emit`,
-> `skb_dst_force`, `get_random_u16`) are standard across Linux 6.1–7.0.
+> `skb_dst_force`, `nf_ct_netns_get`, `get_random_u16`) with zero
+> `#if LINUX_VERSION_CODE` conditionals, but have not yet been executed in CI
+> for v0.2.1.
 
-| Linux Kernel | Support Tier | Compiler Targets | Status |
+| Linux Kernel | Support Tier | Compiler / Config | Verification Status (v0.2.1) |
 |---|---|---|---|
-| Linux 6.1 LTS | Optional legacy | GCC / Clang | Targeted (APIs compatible; CI verification pending) |
-| Linux 6.6 LTS | Required | GCC / Clang | Targeted (included in CI matrix) |
-| Linux 6.12 LTS | Required | GCC / Clang | Targeted (included in CI matrix: IPv6 + IPv4-only) |
-| Linux 6.18 | Required | GCC / Clang | Targeted (add to CI matrix once released on kernel.org) |
-| Linux 7.0 | Required | GCC / Clang | Baseline v0.2.0 built on `7.0.0-43-generic`; v0.2.1 CI/host verification pending |
+| Linux 6.1 LTS | Optional legacy | GCC / Clang | **Intended (unverified)** |
+| Linux 6.6 LTS (`6.6.68`) | Required | GCC (`W=1`), IPv6 | **Verified compile (CI)** (`nf_preface.ko` + KUnit) |
+| Linux 6.12 LTS (`6.12.10`) | Required | GCC (`W=1`), IPv6 & IPv4-only; Clang (`LLVM=1`, `W=1`) | **Verified compile + runtime (CI)**: KUnit 4/4, isolated VM integration, NAT, `INT_MAX` firewall, KASAN+UBSAN+lockdep+kmemleak, KCSAN+UBSAN+lockdep, VM benchmark |
+| Ubuntu 24.04 distro kernel | Required | GCC (`W=1`), Sparse (`C=2 W=1`), DKMS | **Verified compile + Sparse + DKMS (CI)** |
+| Linux 6.18 | Required | GCC / Clang | **Intended (unverified)** |
+| Linux 7.0 | Required | GCC / Clang | **Intended (unverified for v0.2.1)**; baseline v0.2.0 built on `7.0.0-43-generic` |
 
-## Target Architecture Matrix
+## Target vs. Verified Architecture Matrix
 
-| Architecture | Support Tier | Notes |
+| Architecture | Support Tier | Verification Status (v0.2.1) |
 |---|---|---|
-| `x86_64` | Required | Primary CI and VM integration target |
-| `arm64` | Required | Endian-safe and 64-bit `u64_stats_sync` compatible |
-| `arm` (32-bit) | Optional | Uses `u64_stats_sync` seqcount for tear-free 64-bit per-CPU stats |
-| `riscv` | Optional | No arch-specific assembly or assumptions |
+| `x86_64` | Required | **Verified (CI)** — compilation, Sparse, DKMS, KUnit, VM integration, debug kernels |
+| `arm64` | Required | **Intended (unverified on Linux)** — host unit tests ran on macOS ARM64; Linux kernel cross/native build pending |
+| `arm` (32-bit) | Optional | **Intended (unverified)** — uses `u64_stats_sync` seqcount for tear-free 64-bit stats |
+| `riscv` | Optional | **Intended (unverified)** — no arch-specific code |
 
 ## Network Namespace Boundary
 

@@ -49,6 +49,18 @@ sudo TARGET_HOST=10.200.2.2 IFACE=eth0 DURATION=15 ITERS=5 STREAMS=4 \
 
 ## Recorded Results
 
-_No v0.2.1 benchmark measurements have been executed yet (development host is
-macOS without a Linux kernel environment). Populate this section only with
-measured results from reproducible runs._
+### Isolated VM veth Baseline (CI Run `50251980657`, commit `f60d354`)
+
+- **Environment**: GitHub Actions `ubuntu-24.04` KVM guest (QEMU/virtme-ng, 2 vCPUs, 2 GiB RAM), Linux `6.12.10` (`CONFIG_KASAN=n`, `CONFIG_PROVE_LOCKING=n`), isolated `veth` network namespaces (`nfp_bench_c` <-> `init_net` router <-> `nfp_bench_s`)
+- **Command**: `SELF_TEST_NETNS=1 DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh`
+
+| Case | Median (Gbps) | Min (Gbps) | Max (Gbps) | Iterations |
+|---|---:|---:|---:|---:|
+| `01_unloaded` | 71.247 | 70.320 | 73.839 | 3 |
+| `02_loaded_disabled` (`enabled=0`) | 63.838 | 62.980 | 71.079 | 3 |
+| `03_passive_observe` (`enabled=1 observe_only=1 skip_private=0`) | 63.623 | 63.614 | 63.979 | 3 |
+
+**Interpretation & Caveats**:
+- The ~10% drop from `01_unloaded` (`71.247 Gbps`) to `02_loaded_disabled` (`63.838 Gbps`) occurs because loading `nf_preface.ko` calls `nf_ct_netns_get()`, which activates `nf_conntrack` hooks in `init_net` on a clean VM that had no prior stateful firewall rules. On hosts that already run stateful `nftables`/`iptables`/NAT, `nf_conntrack` is already active in the unloaded baseline.
+- Incremental overhead of `03_passive_observe` (`63.623 Gbps`) vs. `02_loaded_disabled` (`63.838 Gbps`) was ~0.3% (~0.215 Gbps, within VM run-to-run variance).
+- Physical NIC hardware offload and `perf`/`mpstat` measurements on bare-metal hardware remain pending.

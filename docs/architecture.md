@@ -45,10 +45,14 @@ namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
    - Validates all load-time parameters before allocating resources.
    - Initializes per-CPU `u64_stats_sync` structures across all possible CPUs.
    - Allocates initial RCU payload using `struct_size()`.
+   - Acquires `nf_conntrack` base hooks in `init_net` via `nf_ct_netns_get()`
+     for IPv4 (and IPv6 when `CONFIG_IPV6`) so conntrack entries are populated
+     even on hosts without pre-existing stateful firewall rules.
    - Registers IPv4 hook, then IPv6 hook (if `CONFIG_IPV6`).
    - Creates `/proc/nf_preface/{stats,payload}` (if `CONFIG_PROC_FS`).
    - Rolls back all prior steps cleanly if any step fails.
 2. **Exit (`nf_preface_exit`)**:
    - Removes `/proc/nf_preface` first (waits for active `/proc` I/O).
-   - Unregisters Netfilter hooks (waits for active hook executions via `synchronize_net()`).
+   - Unregisters Netfilter hooks (waits for active hook executions via `synchronize_net()`)
+     and releases conntrack netns references via `nf_ct_netns_put()`.
    - Clears `active_payload`, runs `synchronize_rcu()` + `rcu_barrier()`, and frees the final payload.
