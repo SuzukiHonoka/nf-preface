@@ -1,21 +1,34 @@
 # nf-preface
 
-Lightweight Linux Netfilter kernel module (`nf_preface.ko`) that injects a single low-TTL (or optional bad-checksum) decoy TCP `PSH+ACK` packet carrying a whitelisted protocol preface (`SSH-2.0` banner or HTTP/2 `h2c` preface) immediately before the first real outgoing TCP payload packet of external internet connections.
+Lightweight Linux Netfilter kernel module (`nf_preface.ko`) that injects a single low-TTL (or optional bad-checksum) decoy TCP `PSH+ACK` packet carrying a whitelisted protocol preface (`SSH-2.0` banner or HTTP/2 `h2c` preface) on external internet TCP connections — covering **both outbound and accepted inbound flows**:
 
-Unlike dual-ended relays (`preface-relay`), `nf-preface` is **single-sided** — it works transparently against any unmodified remote TCP/TLS server with **zero server-side changes**.
+- **Outbound flows** (`IP_CT_ESTABLISHED`): injects the decoy immediately *before* the first outgoing payload packet (same `seq`/`ack`).
+- **Inbound flows** (`IP_CT_ESTABLISHED_REPLY`, `inbound_synack=1`): injects the decoy (`seq = synack.seq + 1`) immediately *after* the outgoing `SYN+ACK`, so the decoy reaches the ISP DPI box before the remote client's first payload packet (`TLS ClientHello`) arrives.
+
+Unlike dual-ended relays (`preface-relay`), `nf-preface` is **single-sided** — it works transparently against any unmodified remote TCP/TLS client or server with **zero peer changes**.
 
 ---
 
 ## How It Works
 
 ```
-[Local / Forwarded TCP Flow]
+[Outbound TCP Flow: Local -> Remote]
    1. SYN / SYN-ACK / ACK      ──► untouched
    2. First outgoing data pkt  ──► nf_preface (POST_ROUTING, priority LAST-1)
         ├─ Decoy PSH+ACK (same seq/ack, TTL=3, "SSH-2.0-OpenSSH_9.6\r\n")
         │     └─► classified by ISP DPI at Hop 2–3, then dropped by TTL expiry
         └─ Real PSH+ACK (original skb, untouched, full TSO/GSO/TX-csum offload)
               └─► reaches remote server cleanly with zero corruption
+   3. All subsequent packets   ──► 1-branch fast-path exit via ct->mark bit
+
+[Inbound TCP Flow: Remote -> Local Server / Relay]
+   1. Incoming SYN             ──► untouched
+   2. Outgoing SYN+ACK         ──► nf_preface (POST_ROUTING, priority LAST-1)
+        ├─ Real SYN+ACK (original skb, untouched)
+        │     └─► travels to remote client
+        └─ Decoy PSH+ACK (seq = synack.seq + 1, TTL=3, "SSH-2.0-OpenSSH_9.6\r\n")
+              └─► reaches ISP DPI at Hop 2–3 BEFORE remote client sends ClientHello,
+                  then dropped cleanly by TTL expiry before reaching remote client
    3. All subsequent packets   ──► 1-branch fast-path exit via ct->mark bit
 ```
 
@@ -76,10 +89,10 @@ sudo insmod ./nf_preface.ko oif=pppoe-wan ttl=2
 ### DKMS Install (Survives Kernel Upgrades)
 
 ```bash
-sudo cp -r . /usr/src/nf-preface-0.1.0
-sudo dkms add -m nf-preface -v 0.1.0
-sudo dkms build -m nf-preface -v 0.1.0
-sudo dkms install -m nf-preface -v 0.1.0
+sudo cp -r . /usr/src/nf-preface-0.2.0
+sudo dkms add -m nf-preface -v 0.2.0
+sudo dkms build -m nf-preface -v 0.2.0
+sudo dkms install -m nf-preface -v 0.2.0
 
 # Optional: load automatically at boot
 echo "nf_preface" | sudo tee /etc/modules-load.d/nf_preface.conf
@@ -94,6 +107,7 @@ echo "options nf_preface oif=eth0 ttl=3" | sudo tee /etc/modprobe.d/nf_preface.c
 |---|---|:---:|---|
 | `enabled` | `1` | Yes | Master on/off switch |
 | `auto_mode` | `1` | Yes | `1` = auto-inject on external TCP flows; `0` = only inject when `skb->mark == fwmark` |
+| `inbound_synack` | `1` | Yes | `1` = inject post-`SYN+ACK` decoy (`seq+1`) on accepted inbound external TCP flows |
 | `skip_private` | `1` | Yes | Automatically bypass all private/LAN/loopback/CGNAT/ULA/multicast traffic |
 | `oif` | `""` | Load-time | Optional egress interface allowlist (e.g. `oif=eth0`) |
 | `ttl` | `3` | Yes | Decoy IPv4 TTL / IPv6 Hop Limit (`0` = keep original TTL) |

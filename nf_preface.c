@@ -4,16 +4,23 @@
  *
  * Injects a single low-TTL (or optional bad-checksum) decoy TCP PSH+ACK packet
  * carrying a whitelisted protocol preface (e.g. SSH-2.0 banner or HTTP/2 h2c
- * preface) immediately before the first real outgoing TCP payload packet of
- * external internet connections.
+ * preface) to classify external internet flows into an unthrottled QoS class
+ * on ISP DPI boxes:
+ *
+ *   - Outbound flows (IP_CT_ESTABLISHED): injects the decoy immediately BEFORE
+ *     the first outgoing TCP payload packet (same seq/ack).
+ *   - Inbound flows (IP_CT_ESTABLISHED_REPLY, inbound_synack=1): injects the
+ *     decoy (seq = synack.seq + 1) immediately AFTER the outgoing SYN+ACK so
+ *     the decoy reaches the ISP DPI box before the remote client's first
+ *     payload packet (e.g. TLS ClientHello) arrives.
  *
  * Key design properties:
  *   - Runs strictly once per TCP flow (tracked via one atomic bit in ct->mark).
  *   - Lockless hot path (RCU payload + per-CPU stats, zero spinlocks in hook).
  *   - Never modifies or linearizes real data packets (preserves TSO/GSO/GRO
  *     and NIC TX checksum offload on 100% of real traffic).
- *   - Compatible with nftables flowtable offloading (injects on first payload
- *     packet before flow offload engages).
+ *   - Compatible with nftables flowtable offloading (injects on SYN+ACK or
+ *     first payload packet before flow offload engages).
  *   - Automatically passes through all internal / private / LAN / loopback /
  *     Docker / WireGuard / Tailscale / CGNAT / IPv6 ULA & link-local traffic.
  *   - Zero checksum errors in default low-TTL mode (valid IP + TCP checksums).
@@ -47,7 +54,7 @@
 #include <net/checksum.h>
 #include <net/netfilter/nf_conntrack.h>
 
-#define NF_PREFACE_VERSION	"0.1.0"
+#define NF_PREFACE_VERSION	"0.2.0"
 #define NF_PREFACE_MAX_PAYLOAD	1400
 #define NF_PREFACE_PROC_DIR	"nf_preface"
 
@@ -66,7 +73,11 @@ MODULE_PARM_DESC(enabled, "Enable/disable preface injection at runtime (default:
 
 static bool auto_mode = true;
 module_param(auto_mode, bool, 0644);
-MODULE_PARM_DESC(auto_mode, "Auto-inject on first outgoing TCP data packet of external flows; false = require skb->mark == fwmark (default: true)");
+MODULE_PARM_DESC(auto_mode, "Auto-inject on external TCP flows; false = require skb->mark == fwmark (default: true)");
+
+static bool inbound_synack = true;
+module_param(inbound_synack, bool, 0644);
+MODULE_PARM_DESC(inbound_synack, "Inject post-SYN+ACK decoy (seq+1) on accepted inbound external TCP flows (default: true)");
 
 static bool skip_private = true;
 module_param(skip_private, bool, 0644);
@@ -120,8 +131,10 @@ static DEFINE_MUTEX(payload_write_mutex);
 static struct nf_preface_payload __rcu *active_payload;
 
 struct nf_preface_stats {
-	u64 injected_v4;
-	u64 injected_v6;
+	u64 injected_v4_out;
+	u64 injected_v4_in;
+	u64 injected_v6_out;
+	u64 injected_v6_in;
 	u64 skipped_done;
 	u64 skipped_private;
 	u64 skipped_oif;
@@ -257,12 +270,12 @@ static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 }
 
 static void init_decoy_tcp(struct tcphdr *th, const struct tcphdr *oth,
-			   const u8 *pl, unsigned int pl_len)
+			   bool seq_plus_one, const u8 *pl, unsigned int pl_len)
 {
 	memset(th, 0, sizeof(*th));
 	th->source = oth->source;
 	th->dest = oth->dest;
-	th->seq = oth->seq;
+	th->seq = seq_plus_one ? htonl(ntohl(oth->seq) + 1) : oth->seq;
 	th->ack_seq = oth->ack_seq;
 	th->doff = sizeof(*th) / 4; /* clean 20-byte standard TCP header */
 	th->psh = 1;
@@ -291,8 +304,11 @@ static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state
 	return state->okfn(state->net, state->sk, skb);
 }
 
-static int xmit_decoy4(const struct sk_buff *oskb, const struct iphdr *oiph,
-		       const struct tcphdr *oth, const struct nf_hook_state *state)
+static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
+				    const struct iphdr *oiph,
+				    const struct tcphdr *oth,
+				    bool seq_plus_one,
+				    int *errp)
 {
 	const struct nf_preface_payload *pl;
 	unsigned int pl_len, tcp_len, cfg_ttl;
@@ -300,18 +316,21 @@ static int xmit_decoy4(const struct sk_buff *oskb, const struct iphdr *oiph,
 	struct iphdr *iph;
 	struct tcphdr *th;
 
+	*errp = 0;
+
 	rcu_read_lock();
 	pl = rcu_dereference(active_payload);
 	if (unlikely(!pl || pl->len == 0)) {
 		rcu_read_unlock();
-		return 0;
+		return NULL;
 	}
 	pl_len = pl->len;
 
 	skb = alloc_decoy_skb(oskb, sizeof(*iph), pl_len);
 	if (unlikely(!skb)) {
 		rcu_read_unlock();
-		return -ENOMEM;
+		*errp = -ENOMEM;
+		return NULL;
 	}
 
 	skb->protocol = htons(ETH_P_IP);
@@ -336,7 +355,7 @@ static int xmit_decoy4(const struct sk_buff *oskb, const struct iphdr *oiph,
 	iph->check = ip_fast_csum((unsigned char *)iph, iph->ihl);
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_plus_one, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = tcp_v4_check(tcp_len, iph->saddr, iph->daddr,
@@ -344,11 +363,14 @@ static int xmit_decoy4(const struct sk_buff *oskb, const struct iphdr *oiph,
 	if (unlikely(READ_ONCE(bad_csum)))
 		th->check ^= htons(0x1234);
 
-	return send_decoy_skb(skb, state);
+	return skb;
 }
 
-static int xmit_decoy6(const struct sk_buff *oskb, const struct ipv6hdr *oip6h,
-		       const struct tcphdr *oth, const struct nf_hook_state *state)
+static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
+				    const struct ipv6hdr *oip6h,
+				    const struct tcphdr *oth,
+				    bool seq_plus_one,
+				    int *errp)
 {
 	const struct nf_preface_payload *pl;
 	unsigned int pl_len, tcp_len, cfg_ttl;
@@ -356,18 +378,21 @@ static int xmit_decoy6(const struct sk_buff *oskb, const struct ipv6hdr *oip6h,
 	struct ipv6hdr *ip6h;
 	struct tcphdr *th;
 
+	*errp = 0;
+
 	rcu_read_lock();
 	pl = rcu_dereference(active_payload);
 	if (unlikely(!pl || pl->len == 0)) {
 		rcu_read_unlock();
-		return 0;
+		return NULL;
 	}
 	pl_len = pl->len;
 
 	skb = alloc_decoy_skb(oskb, sizeof(*ip6h), pl_len);
 	if (unlikely(!skb)) {
 		rcu_read_unlock();
-		return -ENOMEM;
+		*errp = -ENOMEM;
+		return NULL;
 	}
 
 	skb->protocol = htons(ETH_P_IPV6);
@@ -384,7 +409,7 @@ static int xmit_decoy6(const struct sk_buff *oskb, const struct ipv6hdr *oip6h,
 	ip6h->hop_limit = (cfg_ttl > 0 && cfg_ttl <= 255) ? (u8)cfg_ttl : oip6h->hop_limit;
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_plus_one, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, tcp_len,
@@ -392,7 +417,7 @@ static int xmit_decoy6(const struct sk_buff *oskb, const struct ipv6hdr *oip6h,
 	if (unlikely(READ_ONCE(bad_csum)))
 		th->check ^= htons(0x1234);
 
-	return send_decoy_skb(skb, state);
+	return skb;
 }
 
 /* ---------- Netfilter POST_ROUTING Hooks ---------- */
@@ -410,14 +435,21 @@ static __always_inline bool tcp_is_first_data_pkt(const struct sk_buff *skb,
 	return (int)skb->len > hdr_end;
 }
 
+static __always_inline bool tcp_is_synack(const struct tcphdr *th)
+{
+	return th->syn && th->ack && !th->rst && !th->fin;
+}
+
 static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 				     const struct nf_hook_state *state)
 {
 	enum ip_conntrack_info ctinfo;
 	struct nf_conn *ct;
+	struct sk_buff *decoy;
 	struct iphdr *iph;
 	struct tcphdr *th;
-	bool is_auto;
+	bool is_auto, is_synack;
+	int err;
 
 	if (unlikely(!READ_ONCE(enabled) || !READ_ONCE(enable_ipv4)))
 		return NF_ACCEPT;
@@ -433,7 +465,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	if (is_auto) {
 		if (unlikely(!ct))
 			return NF_ACCEPT;
-		if (ctinfo != IP_CT_ESTABLISHED)
+		if (ctinfo != IP_CT_ESTABLISHED && ctinfo != IP_CT_ESTABLISHED_REPLY)
 			return NF_ACCEPT;
 		if (likely(READ_ONCE(ct->mark) & ct_done_mask)) {
 			this_cpu_inc(pcpu_stats.skipped_done);
@@ -469,18 +501,59 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 
 	iph = ip_hdr(skb);
 	th = tcp_hdr(skb);
+	is_synack = tcp_is_synack(th);
 
 	if (is_auto) {
-		if (!tcp_is_first_data_pkt(skb, th))
-			return NF_ACCEPT;
-		if (!claim_ct_flow(ct))
-			return NF_ACCEPT;
+		if (ctinfo == IP_CT_ESTABLISHED_REPLY) {
+			if (!READ_ONCE(inbound_synack))
+				return NF_ACCEPT;
+			if (!is_synack) {
+				/* Pre-existing flow from before load: fast-mark */
+				if (tcp_is_first_data_pkt(skb, th))
+					claim_ct_flow(ct);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		} else {
+			if (!tcp_is_first_data_pkt(skb, th))
+				return NF_ACCEPT;
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
 	}
 
-	if (unlikely(xmit_decoy4(skb, iph, th, state) != 0))
+	if (is_synack) {
+		/*
+		 * Inbound accepted flow: build decoy (seq = synack.seq + 1)
+		 * BEFORE state->okfn consumes skb, transmit real SYN+ACK first
+		 * untouched, then transmit the low-TTL decoy immediately behind
+		 * it so the ISP DPI classifies the flow before the remote client
+		 * can send its first payload packet.
+		 */
+		decoy = build_decoy4(skb, iph, th, true, &err);
+		state->okfn(state->net, state->sk, skb);
+		if (decoy) {
+			if (unlikely(send_decoy_skb(decoy, state) != 0))
+				this_cpu_inc(pcpu_stats.errors);
+			else
+				this_cpu_inc(pcpu_stats.injected_v4_in);
+		} else if (unlikely(err != 0)) {
+			this_cpu_inc(pcpu_stats.errors);
+		}
+		return NF_STOLEN;
+	}
+
+	/* Outbound flow: transmit decoy BEFORE the real first payload packet */
+	decoy = build_decoy4(skb, iph, th, false, &err);
+	if (decoy) {
+		if (unlikely(send_decoy_skb(decoy, state) != 0))
+			this_cpu_inc(pcpu_stats.errors);
+		else
+			this_cpu_inc(pcpu_stats.injected_v4_out);
+	} else if (unlikely(err != 0)) {
 		this_cpu_inc(pcpu_stats.errors);
-	else
-		this_cpu_inc(pcpu_stats.injected_v4);
+	}
 
 	/* Return original skb completely unmodified (preserves GSO/TSO/TX-csum) */
 	return NF_ACCEPT;
@@ -491,9 +564,11 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 {
 	enum ip_conntrack_info ctinfo;
 	struct nf_conn *ct;
+	struct sk_buff *decoy;
 	struct ipv6hdr *ip6h;
 	struct tcphdr *th;
-	bool is_auto;
+	bool is_auto, is_synack;
+	int err;
 
 	if (unlikely(!READ_ONCE(enabled) || !READ_ONCE(enable_ipv6)))
 		return NF_ACCEPT;
@@ -508,7 +583,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	if (is_auto) {
 		if (unlikely(!ct))
 			return NF_ACCEPT;
-		if (ctinfo != IP_CT_ESTABLISHED)
+		if (ctinfo != IP_CT_ESTABLISHED && ctinfo != IP_CT_ESTABLISHED_REPLY)
 			return NF_ACCEPT;
 		if (likely(READ_ONCE(ct->mark) & ct_done_mask)) {
 			this_cpu_inc(pcpu_stats.skipped_done);
@@ -540,18 +615,50 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 
 	ip6h = ipv6_hdr(skb);
 	th = tcp_hdr(skb);
+	is_synack = tcp_is_synack(th);
 
 	if (is_auto) {
-		if (!tcp_is_first_data_pkt(skb, th))
-			return NF_ACCEPT;
-		if (!claim_ct_flow(ct))
-			return NF_ACCEPT;
+		if (ctinfo == IP_CT_ESTABLISHED_REPLY) {
+			if (!READ_ONCE(inbound_synack))
+				return NF_ACCEPT;
+			if (!is_synack) {
+				if (tcp_is_first_data_pkt(skb, th))
+					claim_ct_flow(ct);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		} else {
+			if (!tcp_is_first_data_pkt(skb, th))
+				return NF_ACCEPT;
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
 	}
 
-	if (unlikely(xmit_decoy6(skb, ip6h, th, state) != 0))
+	if (is_synack) {
+		decoy = build_decoy6(skb, ip6h, th, true, &err);
+		state->okfn(state->net, state->sk, skb);
+		if (decoy) {
+			if (unlikely(send_decoy_skb(decoy, state) != 0))
+				this_cpu_inc(pcpu_stats.errors);
+			else
+				this_cpu_inc(pcpu_stats.injected_v6_in);
+		} else if (unlikely(err != 0)) {
+			this_cpu_inc(pcpu_stats.errors);
+		}
+		return NF_STOLEN;
+	}
+
+	decoy = build_decoy6(skb, ip6h, th, false, &err);
+	if (decoy) {
+		if (unlikely(send_decoy_skb(decoy, state) != 0))
+			this_cpu_inc(pcpu_stats.errors);
+		else
+			this_cpu_inc(pcpu_stats.injected_v6_out);
+	} else if (unlikely(err != 0)) {
 		this_cpu_inc(pcpu_stats.errors);
-	else
-		this_cpu_inc(pcpu_stats.injected_v6);
+	}
 
 	return NF_ACCEPT;
 }
@@ -609,8 +716,10 @@ static int stats_show(struct seq_file *m, void *v)
 	for_each_possible_cpu(cpu) {
 		const struct nf_preface_stats *s = per_cpu_ptr(&pcpu_stats, cpu);
 
-		total.injected_v4 += READ_ONCE(s->injected_v4);
-		total.injected_v6 += READ_ONCE(s->injected_v6);
+		total.injected_v4_out += READ_ONCE(s->injected_v4_out);
+		total.injected_v4_in += READ_ONCE(s->injected_v4_in);
+		total.injected_v6_out += READ_ONCE(s->injected_v6_out);
+		total.injected_v6_in += READ_ONCE(s->injected_v6_in);
 		total.skipped_done += READ_ONCE(s->skipped_done);
 		total.skipped_private += READ_ONCE(s->skipped_private);
 		total.skipped_oif += READ_ONCE(s->skipped_oif);
@@ -626,6 +735,7 @@ static int stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "version:               %s\n", NF_PREFACE_VERSION);
 	seq_printf(m, "enabled:               %u\n", READ_ONCE(enabled));
 	seq_printf(m, "auto_mode:             %u\n", READ_ONCE(auto_mode));
+	seq_printf(m, "inbound_synack:        %u\n", READ_ONCE(inbound_synack));
 	seq_printf(m, "skip_private:          %u\n", READ_ONCE(skip_private));
 	seq_printf(m, "oif:                   %s\n", oif[0] ? oif : "<all-non-lo>");
 	seq_printf(m, "ttl:                   %u\n", READ_ONCE(ttl));
@@ -633,8 +743,10 @@ static int stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "repeat:                %u\n", READ_ONCE(repeat));
 	seq_printf(m, "ct_mark_mask:          0x%08x\n", ct_done_mask);
 	seq_printf(m, "payload_len:           %u\n", pl_len);
-	seq_printf(m, "injected_v4:           %llu\n", total.injected_v4);
-	seq_printf(m, "injected_v6:           %llu\n", total.injected_v6);
+	seq_printf(m, "injected_v4_out:       %llu\n", total.injected_v4_out);
+	seq_printf(m, "injected_v4_in:        %llu\n", total.injected_v4_in);
+	seq_printf(m, "injected_v6_out:       %llu\n", total.injected_v6_out);
+	seq_printf(m, "injected_v6_in:        %llu\n", total.injected_v6_in);
 	seq_printf(m, "skipped_done_pkts:     %llu\n", total.skipped_done);
 	seq_printf(m, "skipped_private_flows: %llu\n", total.skipped_private);
 	seq_printf(m, "skipped_oif_flows:     %llu\n", total.skipped_oif);
@@ -752,8 +864,8 @@ static int __init nf_preface_init(void)
 		return ret;
 	}
 
-	pr_info("loaded v%s (auto_mode=%u skip_private=%u oif=%s ttl=%u bad_csum=%u preset=%s ct_mark=0x%08x)\n",
-		NF_PREFACE_VERSION, auto_mode, skip_private,
+	pr_info("loaded v%s (auto_mode=%u inbound_synack=%u skip_private=%u oif=%s ttl=%u bad_csum=%u preset=%s ct_mark=0x%08x)\n",
+		NF_PREFACE_VERSION, auto_mode, inbound_synack, skip_private,
 		oif[0] ? oif : "<all-non-lo>",
 		ttl, bad_csum, preset, ct_done_mask);
 	return 0;
@@ -781,5 +893,5 @@ module_exit(nf_preface_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("SuzukiHonoka");
-MODULE_DESCRIPTION("Single-packet Netfilter DPI preface injector with automatic internal-traffic bypass");
+MODULE_DESCRIPTION("Single-packet Netfilter DPI preface injector with outbound & inbound post-SYN+ACK support");
 MODULE_VERSION(NF_PREFACE_VERSION);
