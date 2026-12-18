@@ -1327,17 +1327,29 @@ static int __init nf_preface_init(void)
 	if (ret)
 		return ret;
 
-	ret = nf_register_net_hook(&init_net, &nf_preface_hook_v4);
+	ret = nf_ct_netns_get(&init_net, NFPROTO_IPV4);
 	if (ret) {
-		pr_err("nf_register_net_hook(ipv4) failed: %d\n", ret);
+		pr_err("nf_ct_netns_get(ipv4) failed: %d\n", ret);
 		goto err_payload;
 	}
 
+	ret = nf_register_net_hook(&init_net, &nf_preface_hook_v4);
+	if (ret) {
+		pr_err("nf_register_net_hook(ipv4) failed: %d\n", ret);
+		goto err_ct_v4;
+	}
+
 #if IS_ENABLED(CONFIG_IPV6)
+	ret = nf_ct_netns_get(&init_net, NFPROTO_IPV6);
+	if (ret) {
+		pr_err("nf_ct_netns_get(ipv6) failed: %d\n", ret);
+		goto err_v4;
+	}
+
 	ret = nf_register_net_hook(&init_net, &nf_preface_hook_v6);
 	if (ret) {
 		pr_err("nf_register_net_hook(ipv6) failed: %d\n", ret);
-		goto err_v4;
+		goto err_ct_v6;
 	}
 #endif
 
@@ -1375,11 +1387,15 @@ err_v6:
 #endif
 #endif
 #if IS_ENABLED(CONFIG_IPV6)
+err_ct_v6:
+	nf_ct_netns_put(&init_net, NFPROTO_IPV6);
 err_v4:
 #endif
 #if IS_ENABLED(CONFIG_PROC_FS) || IS_ENABLED(CONFIG_IPV6)
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
 #endif
+err_ct_v4:
+	nf_ct_netns_put(&init_net, NFPROTO_IPV4);
 err_payload:
 	free_active_payload_sync();
 	return ret;
@@ -1396,8 +1412,10 @@ static void __exit nf_preface_exit(void)
 
 #if IS_ENABLED(CONFIG_IPV6)
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v6);
+	nf_ct_netns_put(&init_net, NFPROTO_IPV6);
 #endif
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+	nf_ct_netns_put(&init_net, NFPROTO_IPV4);
 
 	free_active_payload_sync();
 
