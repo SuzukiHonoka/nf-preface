@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to `nf-preface` are documented in this file.
+
+## [0.2.1] - Unreleased
+
+### Safety & Correctness (P0)
+- **Conservative defaults**: changed `enabled` default from `true` to `false`,
+  added `observe_only` defaulting to `true`, and changed `inbound_synack`
+  default from `true` to `false`.
+- **Netfilter policy integrity**: removed direct `state->okfn()` invocation and
+  `NF_STOLEN` verdict on ordinary `SYN+ACK` packets so downstream `POST_ROUTING`
+  hooks (conntrack confirmation, firewall policy, SELinux) are never bypassed.
+  `inbound_synack=1` is now restricted to passive observation (`observe_only=1`)
+  and rejected with `-EOPNOTSUPP` in active mode.
+- **Policy-respecting synthetic egress**: switched active outbound synthetic
+  transmission from `state->okfn()` to `dst_output(state->net, NULL, skb)` with
+  `IP_CT_UNTRACKED` so `POST_ROUTING` policies apply without hook recursion.
+- **Read-only SKB parsing**: replaced `pskb_may_pull()` and `skb_transport_offset()`
+  with read-only `skb_header_pointer()` and explicit `nh_off + iph->ihl * 4`
+  (IPv4) / `nh_off + sizeof(struct ipv6hdr)` (IPv6) offset computation, fixing
+  forwarded packets and validating IPv4 `ihl >= 5` and TCP `doff` bounds.
+- **Safe `dst_entry` handling**: replaced raw `dst_clone()` with
+  `skb_dst_copy()` + `skb_dst_force()`, avoiding `SKB_DST_NOREF` refcount bugs;
+  conservatively skip XFRM/IPsec and oversized-MTU destinations.
+- **Conntrack isolation**: stopped mutating `ct->mark` in passive mode or on
+  unrelated flows (non-TCP, private/non-unicast, wrong `oif`, unconfirmed
+  conntrack entries). Switched `cmpxchg` to `try_cmpxchg` with
+  `nf_conntrack_event_cache(IPCT_MARK, ct)`.
+- **Strict parameter validation**: added KCSAN-safe `READ_ONCE`/`WRITE_ONCE`
+  `module_param_cb` callbacks; reject unknown `preset` values, out-of-range
+  `ttl` (`> 255`), `repeat` (`< 1 || > 4`), `ct_mark_bit` (`> 31`), invalid
+  `oif` (including `"lo"`), `enable_ipv6=1` without `CONFIG_IPV6`, and
+  `observe_only=0` with `inbound_synack=1`.
+- **Management hardening**: restricted `/proc/nf_preface/payload` to mode `0600`
+  and `CAP_NET_ADMIN`, eliminated double allocation on write and `GFP_ATOMIC`
+  on read, and fixed init rollback ordering on `/proc` or hook failures.
+
+### Kernel Engineering & Portability (P1)
+- Converted per-CPU counters to `u64_stats_sync` / `u64_stats_t` with
+  `get_cpu_ptr()` for tear-free 32-bit safety and `CONFIG_DEBUG_PREEMPT`
+  cleanliness.
+- Added compile-time guards for `CONFIG_NETFILTER`, `CONFIG_NF_CONNTRACK`,
+  `CONFIG_NF_CONNTRACK_MARK`, and `CONFIG_IPV6` (IPv4-only builds supported).
+- Fixed Sparse `__be16` (`iph->id`) and `__sum16` (`th->check`) type warnings,
+  switched flexible-array allocation to `struct_size()`, removed unused
+  `<linux/version.h>`, and rate-limited runtime log messages.
+
+### Observability, Testing, Build & Docs (P1/P2)
+- Expanded `/proc/nf_preface/stats` to expose all effective configuration fields
+  and separate observation, attempt, success, skip, allocation-error, and
+  TX-error counters.
+- Separated pure classification and validation helpers into `nf_preface_logic.h`
+  with KUnit (`tests/kunit/`) and standalone host unit tests (`tests/unit/`).
+- Added standalone `Kbuild`, target-kernel `KVER` support in `Makefile`, synced
+  `dkms.conf`, integration test scripts, benchmark harness, GitHub Actions CI
+  and release workflows, `SECURITY.md`, and technical documentation under
+  `docs/`.
+
+## [0.2.0] - 2026-12-17
+- Added inbound post-SYN+ACK decoy injection for IPv4 and IPv6.
+
+## [0.1.0] - 2026-12-17
+- Initial Netfilter single-packet TCP preface injector module.

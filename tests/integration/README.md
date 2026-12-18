@@ -1,0 +1,32 @@
+# Isolated VM Integration Tests
+
+`run_integration.sh` validates `nf_preface.ko` inside a disposable Linux VM
+using isolated network namespaces (`nfp_client` <-> `init_net` router <->
+`nfp_server`).
+
+## Requirements
+
+- Disposable Linux VM (e.g., QEMU/KVM or virtme-ng) with root privileges
+- Kernel headers and built `nf_preface.ko`
+- `iproute2`, `python3`, `nftables` (optional for firewall coexistence test),
+  `nf_conntrack` kernel module
+
+## Running
+
+```bash
+make
+sudo NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh
+```
+
+## Scenarios Covered
+
+1. Load-time and runtime parameter rejection (`preset`, `ttl`, `repeat`,
+   `ct_mark_bit`, `oif=lo`, `observe_only=0 inbound_synack=1`).
+2. Conservative default state (`enabled=0`, `observe_only=1`, `inbound_synack=0`).
+3. `/proc/nf_preface/payload` permission (`0600`) and size validation.
+4. TCP stream SHA-256 payload integrity (disabled baseline, passive observation,
+   private address passthrough, IPv4 and IPv6).
+5. `nftables` `postrouting` policy coexistence at `INT_MAX` priority (verifying
+   no hook bypass).
+6. Repeated module load/unload lifecycle and `dmesg` inspection for kernel
+   warnings or KASAN/KCSAN/UBSAN/lockdep/kmemleak diagnostics.
