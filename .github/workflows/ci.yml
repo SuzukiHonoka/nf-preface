@@ -141,6 +141,7 @@ jobs:
           make ${LLVM_ARG} defconfig
           ./scripts/config --enable CONFIG_MODULES
           ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
           ./scripts/config --enable CONFIG_NF_CONNTRACK
           ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
           ./scripts/config --enable CONFIG_PROC_FS
@@ -151,6 +152,7 @@ jobs:
             ./scripts/config --enable CONFIG_IPV6
           fi
           make ${LLVM_ARG} olddefconfig
+          grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
           make ${LLVM_ARG} -j"$(nproc)" modules_prepare
 
       - name: Build module and KUnit tests against Linux ${{ matrix.kver }}
@@ -217,6 +219,7 @@ jobs:
           ./scripts/config --enable CONFIG_VETH
           ./scripts/config --enable CONFIG_IPV6
           ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
           ./scripts/config --enable CONFIG_NF_CONNTRACK
           ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
           ./scripts/config --enable CONFIG_NF_CONNTRACK_EVENTS
@@ -231,6 +234,8 @@ jobs:
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_KUNIT
           make olddefconfig
+          grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
+          grep -q '^CONFIG_KUNIT=y$' .config
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
           make KDIR="/tmp/linux-${KVER}" check
@@ -278,6 +283,7 @@ jobs:
           ./scripts/config --enable CONFIG_VETH
           ./scripts/config --enable CONFIG_IPV6
           ./scripts/config --enable CONFIG_NETFILTER
+          ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
           ./scripts/config --enable CONFIG_NF_CONNTRACK
           ./scripts/config --enable CONFIG_NF_CONNTRACK_MARK
           ./scripts/config --enable CONFIG_NF_CONNTRACK_EVENTS
@@ -291,6 +297,8 @@ jobs:
           ./scripts/config --enable CONFIG_NFT_MASQ
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_DEBUG_FS
+          ./scripts/config --enable CONFIG_DEBUG_KERNEL
+          ./scripts/config --enable CONFIG_PREEMPT
           ./scripts/config --enable CONFIG_KUNIT
           ./scripts/config --enable CONFIG_UBSAN
           ./scripts/config --enable CONFIG_PROVE_LOCKING
@@ -299,10 +307,20 @@ jobs:
             ./scripts/config --enable CONFIG_KASAN
             ./scripts/config --enable CONFIG_KASAN_INLINE
             ./scripts/config --enable CONFIG_DEBUG_KMEMLEAK
+            ./scripts/config --disable CONFIG_DEBUG_KMEMLEAK_DEFAULT_OFF
           else
             ./scripts/config --enable CONFIG_KCSAN
           fi
           make olddefconfig
+          grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
+          grep -q '^CONFIG_PROVE_LOCKING=y$' .config
+          grep -q '^CONFIG_UBSAN=y$' .config
+          if [ "${{ matrix.profile }}" = "kasan-ubsan-lockdep-kmemleak" ]; then
+            grep -q '^CONFIG_KASAN=y$' .config
+            grep -q '^CONFIG_DEBUG_KMEMLEAK=y$' .config
+          else
+            grep -q '^CONFIG_KCSAN=y$' .config
+          fi
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
           make KDIR="/tmp/linux-${KVER}" check

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * nf_preface.c - Conservative Netfilter TCP preface observer and optional
- *                outbound synthetic-packet injector
+ * Conservative Netfilter TCP preface observer and optional outbound
+ * synthetic-packet injector
  *
  * Operates at NF_INET_POST_ROUTING (init_net only). Loads disabled by default
  * (enabled=0) and defaults to read-only passive observation (observe_only=1).
@@ -562,11 +562,10 @@ static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state
 			break;
 		}
 		ret = dst_output(state->net, NULL, copy);
-		if (ret == NET_XMIT_SUCCESS || ret == NET_XMIT_CN) {
+		if (ret == NET_XMIT_SUCCESS || ret == NET_XMIT_CN)
 			(*sent_pkts)++;
-		} else {
+		else
 			break;
-		}
 	}
 
 	/* dst_output() always consumes skb regardless of return value. */

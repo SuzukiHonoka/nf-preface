@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * nf_preface_logic.h - Pure, testable classification and validation helpers
+ * Pure, testable classification and validation helpers for nf_preface
  *
  * Shared between the kernel module (nf_preface.c), KUnit tests, and
  * standalone host unit tests. Contains no packet-mutation or hook state.

@@ -44,7 +44,9 @@ done
 
 cleanup() {
 	set +e
-	[[ -n "$IPERF_SRV_PID" ]] && kill "$IPERF_SRV_PID" 2>/dev/null || true
+	if [[ -n "$IPERF_SRV_PID" ]]; then
+		kill "$IPERF_SRV_PID" 2>/dev/null || true
+	fi
 	if [[ "$SELF_TEST_NETNS" == "1" ]]; then
 		ip netns del "$NS_CLIENT" 2>/dev/null || true
 		ip netns del "$NS_SERVER" 2>/dev/null || true
@@ -117,7 +119,9 @@ run_case() {
 
 	echo "=== Running benchmark case: ${name} (${ITERS} iterations x ${DURATION}s) ==="
 	for i in $(seq 1 "$ITERS"); do
-		command -v nstat >/dev/null 2>&1 && nstat -r >/dev/null 2>&1 || true
+		if command -v nstat >/dev/null 2>&1; then
+			nstat -r >/dev/null 2>&1 || true
+		fi
 		if command -v mpstat >/dev/null 2>&1; then
 			mpstat -P ALL 1 "$DURATION" > "${dir}/mpstat_${i}.txt" 2>&1 &
 			MPSTAT_PID=$!
@@ -128,8 +132,12 @@ run_case() {
 		run_iperf -c "$TARGET_HOST" -p "$TARGET_PORT" -t "$DURATION" -P "$STREAMS" \
 			--json > "${dir}/iperf3_${i}.json"
 
-		[[ -n "$MPSTAT_PID" ]] && wait "$MPSTAT_PID" || true
-		command -v nstat >/dev/null 2>&1 && nstat > "${dir}/nstat_${i}.txt" 2>&1 || true
+		if [[ -n "$MPSTAT_PID" ]]; then
+			wait "$MPSTAT_PID" || true
+		fi
+		if command -v nstat >/dev/null 2>&1; then
+			nstat > "${dir}/nstat_${i}.txt" 2>&1 || true
+		fi
 		ss -s > "${dir}/ss_${i}.txt" 2>&1 || true
 		if [[ -r /proc/nf_preface/stats ]]; then
 			cat /proc/nf_preface/stats > "${dir}/nf_preface_stats_${i}.txt"
