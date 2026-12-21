@@ -185,11 +185,18 @@ static void test_parameter_validation(void)
 	EXPECT_FALSE(nf_preface_preset_valid("http"));
 	EXPECT_FALSE(nf_preface_preset_valid(NULL));
 
+	/* synack_delay_us */
+	EXPECT_TRUE(nf_preface_synack_delay_valid(0));
+	EXPECT_TRUE(nf_preface_synack_delay_valid(1000));
+	EXPECT_TRUE(nf_preface_synack_delay_valid(10000));
+	EXPECT_FALSE(nf_preface_synack_delay_valid(10001));
+	EXPECT_FALSE(nf_preface_synack_delay_valid(UINT_MAX));
+
 	/* Mode combinations */
 	EXPECT_TRUE(nf_preface_mode_combination_valid(true, false));
 	EXPECT_TRUE(nf_preface_mode_combination_valid(true, true));
 	EXPECT_TRUE(nf_preface_mode_combination_valid(false, false));
-	EXPECT_FALSE(nf_preface_mode_combination_valid(false, true));
+	EXPECT_TRUE(nf_preface_mode_combination_valid(false, true));
 }
 
 static void test_tcp_validation(void)

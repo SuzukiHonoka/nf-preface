@@ -11,11 +11,12 @@
  *     (headers are inspected strictly read-only via skb_header_pointer()).
  *   - Every ordinary packet returns NF_ACCEPT so normal Netfilter hooks
  *     (conntrack confirm, firewall policies, SELinux, NAT) run unaltered.
- *   - Active injection (observe_only=0, opt-in) is restricted to established
- *     outbound TCP data packets; synthetic packets are marked IP_CT_UNTRACKED
- *     and transmitted via dst_output() so POST_ROUTING policies still apply.
- *   - Active post-SYN+ACK injection is intentionally unsupported because it
- *     cannot satisfy Netfilter hook-chain ordering without stealing packets.
+ *   - Active injection (observe_only=0, opt-in) supports established outbound
+ *     TCP data packets (immediate) and optional inbound SYN+ACK flows
+ *     (inbound_synack=1, deferred via a bounded per-CPU softirq hrtimer so the
+ *     real SYN+ACK always returns NF_ACCEPT untouched); synthetic packets are
+ *     marked IP_CT_UNTRACKED and transmitted via dst_output() so POST_ROUTING
+ *     policies still apply.
  *   - Unrelated flows (non-TCP, private/non-unicast, wrong oif, passive mode)
  *     never mutate conntrack marks.
  */
@@ -27,6 +28,9 @@
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/hrtimer.h>
+#include <linux/ktime.h>
 #include <linux/rcupdate.h>
 #include <linux/percpu.h>
 #include <linux/u64_stats_sync.h>
@@ -71,7 +75,8 @@
 #error "nf_preface requires CONFIG_NF_CONNTRACK_MARK"
 #endif
 
-#define NF_PREFACE_PROC_DIR	"nf_preface"
+#define NF_PREFACE_PROC_DIR		"nf_preface"
+#define NF_PREFACE_DEFERRED_MAX_PER_CPU	64U
 
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
 static const bool active_tx_supported = true;
@@ -127,6 +132,7 @@ static bool skip_private = true;
 static unsigned int ttl = 3;
 static bool bad_csum;
 static unsigned int repeat = 1;
+static unsigned int synack_delay_us = 1000;
 static unsigned int fwmark = 0x50520001;
 static bool enable_ipv4 = true;
 static bool enable_ipv6 = IS_ENABLED(CONFIG_IPV6);
@@ -297,6 +303,32 @@ static const struct kernel_param_ops nf_preface_repeat_ops = {
 	.get = param_get_uint_ro_safe,
 };
 
+static int param_set_synack_delay_us(const char *val,
+				     const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (!nf_preface_synack_delay_valid(v)) {
+		pr_warn_ratelimited("invalid synack_delay_us=%u (must be 0..%u)\n",
+				    v, NF_PREFACE_SYNACK_DELAY_MAX_US);
+		return -EINVAL;
+	}
+
+	mutex_lock(&config_mutex);
+	WRITE_ONCE(synack_delay_us, v);
+	mutex_unlock(&config_mutex);
+	return 0;
+}
+
+static const struct kernel_param_ops nf_preface_synack_delay_ops = {
+	.set = param_set_synack_delay_us,
+	.get = param_get_uint_ro_safe,
+};
+
 static int param_set_fwmark(const char *val, const struct kernel_param *kp)
 {
 	unsigned int v;
@@ -327,7 +359,10 @@ module_param_cb(auto_mode, &nf_preface_bool_ops, &auto_mode, 0644);
 MODULE_PARM_DESC(auto_mode, "Match established external TCP flows automatically; false requires skb->mark == fwmark (default: true)");
 
 module_param_cb(inbound_synack, &nf_preface_inbound_ops, &inbound_synack, 0644);
-MODULE_PARM_DESC(inbound_synack, "Observe inbound TCP SYN+ACK flows when observe_only=1; rejected in active mode (default: false)");
+MODULE_PARM_DESC(inbound_synack, "Handle inbound TCP SYN+ACK flows (passive observe or deferred active decoy; default: false)");
+
+module_param_cb(synack_delay_us, &nf_preface_synack_delay_ops, &synack_delay_us, 0644);
+MODULE_PARM_DESC(synack_delay_us, "Delay in microseconds before sending active inbound SYN+ACK decoy (0..10000, default: 1000)");
 
 module_param_cb(skip_private, &nf_preface_bool_ops, &skip_private, 0644);
 MODULE_PARM_DESC(skip_private, "Skip RFC1918/CGNAT/link-local/ULA/documentation destinations (default: true)");
@@ -376,9 +411,14 @@ struct nf_preface_stats {
 	u64_stats_t observed_v6_in_synack_packets;
 	u64_stats_t inject_v4_out_attempts;
 	u64_stats_t inject_v4_out_success;
+	u64_stats_t inject_v4_in_synack_attempts;
+	u64_stats_t inject_v4_in_synack_success;
 	u64_stats_t inject_v6_out_attempts;
 	u64_stats_t inject_v6_out_success;
+	u64_stats_t inject_v6_in_synack_attempts;
+	u64_stats_t inject_v6_in_synack_success;
 	u64_stats_t decoy_packets_sent;
+	u64_stats_t deferred_queue_drops;
 	u64_stats_t skipped_done_packets;
 	u64_stats_t skipped_private_packets;
 	u64_stats_t skipped_oif_packets;
@@ -395,9 +435,14 @@ struct nf_preface_stats_snapshot {
 	u64 observed_v6_in_synack_packets;
 	u64 inject_v4_out_attempts;
 	u64 inject_v4_out_success;
+	u64 inject_v4_in_synack_attempts;
+	u64 inject_v4_in_synack_success;
 	u64 inject_v6_out_attempts;
 	u64 inject_v6_out_success;
+	u64 inject_v6_in_synack_attempts;
+	u64 inject_v6_in_synack_success;
 	u64 decoy_packets_sent;
+	u64 deferred_queue_drops;
 	u64 skipped_done_packets;
 	u64 skipped_private_packets;
 	u64 skipped_oif_packets;
@@ -406,7 +451,14 @@ struct nf_preface_stats_snapshot {
 	u64 tx_errors;
 };
 
+struct nf_preface_deferred_q {
+	spinlock_t lock;
+	struct sk_buff_head list;
+	struct hrtimer timer;
+};
+
 static DEFINE_PER_CPU(struct nf_preface_stats, pcpu_stats);
+static DEFINE_PER_CPU(struct nf_preface_deferred_q, pcpu_deferred);
 
 #if IS_ENABLED(CONFIG_PROC_FS)
 static struct proc_dir_entry *proc_dir;
@@ -519,12 +571,12 @@ static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 }
 
 static void init_decoy_tcp(struct tcphdr *th, const struct tcphdr *oth,
-			   const u8 *pl, unsigned int pl_len)
+			   u32 seq_offset, const u8 *pl, unsigned int pl_len)
 {
 	memset(th, 0, sizeof(*th));
 	th->source = oth->source;
 	th->dest = oth->dest;
-	th->seq = oth->seq;
+	th->seq = seq_offset ? htonl(ntohl(oth->seq) + seq_offset) : oth->seq;
 	th->ack_seq = oth->ack_seq;
 	th->doff = sizeof(*th) / 4;
 	th->psh = 1;
@@ -541,8 +593,8 @@ static __sum16 corrupt_tcp_csum(__sum16 csum)
 	return (__force __sum16)((__force u16)csum ^ 0x1234U);
 }
 
-static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state,
-			  unsigned int *sent_pkts, unsigned int *alloc_errs)
+static int send_decoy_skb_net(struct net *net, struct sk_buff *skb,
+			      unsigned int *sent_pkts, unsigned int *alloc_errs)
 {
 	unsigned int rep = READ_ONCE(repeat);
 	unsigned int i;
@@ -561,7 +613,7 @@ static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state
 			(*alloc_errs)++;
 			break;
 		}
-		ret = dst_output(state->net, NULL, copy);
+		ret = dst_output(net, NULL, copy);
 		if (ret == NET_XMIT_SUCCESS || ret == NET_XMIT_CN)
 			(*sent_pkts)++;
 		else
@@ -569,7 +621,7 @@ static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state
 	}
 
 	/* dst_output() always consumes skb regardless of return value. */
-	ret = dst_output(state->net, NULL, skb);
+	ret = dst_output(net, NULL, skb);
 	if (ret == NET_XMIT_SUCCESS || ret == NET_XMIT_CN) {
 		(*sent_pkts)++;
 		return 0;
@@ -578,9 +630,101 @@ static int send_decoy_skb(struct sk_buff *skb, const struct nf_hook_state *state
 	return ret < 0 ? ret : -ENOBUFS;
 }
 
+static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
+{
+	struct nf_preface_deferred_q *q =
+		container_of(timer, struct nf_preface_deferred_q, timer);
+	struct sk_buff_head ready;
+	struct sk_buff *skb, *next;
+	unsigned long flags;
+	ktime_t now = ktime_get();
+
+	__skb_queue_head_init(&ready);
+
+	spin_lock_irqsave(&q->lock, flags);
+	while ((skb = skb_peek(&q->list)) != NULL) {
+		if (ktime_after(skb->tstamp, now))
+			break;
+		__skb_unlink(skb, &q->list);
+		__skb_queue_tail(&ready, skb);
+	}
+	spin_unlock_irqrestore(&q->lock, flags);
+
+	rcu_read_lock();
+	while ((skb = __skb_dequeue(&ready)) != NULL) {
+		struct dst_entry *dst = skb_dst(skb);
+		bool is_v4 = (skb->protocol == htons(ETH_P_IP));
+		unsigned int sent_pkts, alloc_errs;
+		int err;
+
+		skb->tstamp = 0;
+		if (unlikely(!dst || !dst->dev || !(dst->dev->flags & IFF_UP))) {
+			kfree_skb(skb);
+			nf_preface_stat_inc(tx_errors);
+			continue;
+		}
+
+		err = send_decoy_skb_net(&init_net, skb, &sent_pkts, &alloc_errs);
+		if (sent_pkts)
+			nf_preface_stat_add(decoy_packets_sent, sent_pkts);
+		if (alloc_errs)
+			nf_preface_stat_add(alloc_errors, alloc_errs);
+		if (err)
+			nf_preface_stat_inc(tx_errors);
+		else if (is_v4)
+			nf_preface_stat_inc(inject_v4_in_synack_success);
+		else
+			nf_preface_stat_inc(inject_v6_in_synack_success);
+	}
+	rcu_read_unlock();
+
+	spin_lock_irqsave(&q->lock, flags);
+	next = skb_peek(&q->list);
+	if (next) {
+		ktime_t delta = ktime_sub(next->tstamp, ktime_get());
+
+		if (delta <= 0)
+			delta = ns_to_ktime(1000);
+		hrtimer_forward_now(timer, delta);
+		spin_unlock_irqrestore(&q->lock, flags);
+		return HRTIMER_RESTART;
+	}
+	spin_unlock_irqrestore(&q->lock, flags);
+	return HRTIMER_NORESTART;
+}
+
+static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
+{
+	struct nf_preface_deferred_q *q;
+	unsigned long flags;
+	bool was_empty;
+
+	q = get_cpu_ptr(&pcpu_deferred);
+	spin_lock_irqsave(&q->lock, flags);
+	if (unlikely(skb_queue_len(&q->list) >= NF_PREFACE_DEFERRED_MAX_PER_CPU)) {
+		spin_unlock_irqrestore(&q->lock, flags);
+		put_cpu_ptr(&pcpu_deferred);
+		kfree_skb(skb);
+		nf_preface_stat_inc(deferred_queue_drops);
+		return -ENOSPC;
+	}
+
+	skb->tstamp = ktime_add_us(ktime_get(), delay_us);
+	was_empty = skb_queue_empty(&q->list);
+	__skb_queue_tail(&q->list, skb);
+	if (was_empty)
+		hrtimer_start(&q->timer,
+			      ns_to_ktime((u64)delay_us * NSEC_PER_USEC),
+			      HRTIMER_MODE_REL_SOFT);
+	spin_unlock_irqrestore(&q->lock, flags);
+	put_cpu_ptr(&pcpu_deferred);
+	return 0;
+}
+
 static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 				    const struct iphdr *oiph,
 				    const struct tcphdr *oth,
+				    u32 seq_offset,
 				    int *errp)
 {
 	const struct nf_preface_payload *pl;
@@ -628,7 +772,7 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 	iph->check = ip_fast_csum((unsigned char *)iph, iph->ihl);
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_offset, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = tcp_v4_check(tcp_len, iph->saddr, iph->daddr,
@@ -643,6 +787,7 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 				    const struct ipv6hdr *oip6h,
 				    const struct tcphdr *oth,
+				    u32 seq_offset,
 				    int *errp)
 {
 	const struct nf_preface_payload *pl;
@@ -682,7 +827,7 @@ static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 			  (u8)cfg_ttl : oip6h->hop_limit;
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_offset, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, tcp_len,
@@ -778,9 +923,53 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	is_synack = nf_preface_tcp_flags_is_synack(th->syn, th->ack,
 						   th->fin, th->rst);
 	if (is_synack) {
-		if (observe && READ_ONCE(inbound_synack) &&
-		    (!is_auto || ctinfo == IP_CT_ESTABLISHED_REPLY))
+		unsigned int delay_us;
+
+		if (!READ_ONCE(inbound_synack) ||
+		    (is_auto && ctinfo != IP_CT_ESTABLISHED_REPLY))
+			return NF_ACCEPT;
+
+		if (observe) {
 			nf_preface_stat_inc(observed_v4_in_synack_packets);
+			return NF_ACCEPT;
+		}
+
+		if (ct) {
+			if (unlikely(!nf_ct_is_confirmed(ct))) {
+				nf_preface_stat_inc(skipped_unsupported_packets);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
+
+		nf_preface_stat_inc(inject_v4_in_synack_attempts);
+
+		decoy = build_decoy4(skb, iph, th, 1U, &err);
+		if (!decoy) {
+			if (err == -EMSGSIZE || err == -EOPNOTSUPP)
+				nf_preface_stat_inc(skipped_unsupported_packets);
+			else if (err == -ENOMEM)
+				nf_preface_stat_inc(alloc_errors);
+			return NF_ACCEPT;
+		}
+
+		delay_us = READ_ONCE(synack_delay_us);
+		if (delay_us == 0) {
+			err = send_decoy_skb_net(state->net, decoy,
+						 &sent_pkts, &alloc_errs);
+			if (sent_pkts)
+				nf_preface_stat_add(decoy_packets_sent, sent_pkts);
+			if (alloc_errs)
+				nf_preface_stat_add(alloc_errors, alloc_errs);
+			if (err)
+				nf_preface_stat_inc(tx_errors);
+			else
+				nf_preface_stat_inc(inject_v4_in_synack_success);
+		} else {
+			if (enqueue_deferred_decoy(decoy, delay_us))
+				nf_preface_stat_inc(tx_errors);
+		}
 		return NF_ACCEPT;
 	}
 
@@ -809,7 +998,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 
 	nf_preface_stat_inc(inject_v4_out_attempts);
 
-	decoy = build_decoy4(skb, iph, th, &err);
+	decoy = build_decoy4(skb, iph, th, 0U, &err);
 	if (!decoy) {
 		if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 			nf_preface_stat_inc(skipped_unsupported_packets);
@@ -818,7 +1007,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
-	err = send_decoy_skb(decoy, state, &sent_pkts, &alloc_errs);
+	err = send_decoy_skb_net(state->net, decoy, &sent_pkts, &alloc_errs);
 	if (sent_pkts)
 		nf_preface_stat_add(decoy_packets_sent, sent_pkts);
 	if (alloc_errs)
@@ -917,9 +1106,53 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	is_synack = nf_preface_tcp_flags_is_synack(th->syn, th->ack,
 						   th->fin, th->rst);
 	if (is_synack) {
-		if (observe && READ_ONCE(inbound_synack) &&
-		    (!is_auto || ctinfo == IP_CT_ESTABLISHED_REPLY))
+		unsigned int delay_us;
+
+		if (!READ_ONCE(inbound_synack) ||
+		    (is_auto && ctinfo != IP_CT_ESTABLISHED_REPLY))
+			return NF_ACCEPT;
+
+		if (observe) {
 			nf_preface_stat_inc(observed_v6_in_synack_packets);
+			return NF_ACCEPT;
+		}
+
+		if (ct) {
+			if (unlikely(!nf_ct_is_confirmed(ct))) {
+				nf_preface_stat_inc(skipped_unsupported_packets);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
+
+		nf_preface_stat_inc(inject_v6_in_synack_attempts);
+
+		decoy = build_decoy6(skb, ip6h, th, 1U, &err);
+		if (!decoy) {
+			if (err == -EMSGSIZE || err == -EOPNOTSUPP)
+				nf_preface_stat_inc(skipped_unsupported_packets);
+			else if (err == -ENOMEM)
+				nf_preface_stat_inc(alloc_errors);
+			return NF_ACCEPT;
+		}
+
+		delay_us = READ_ONCE(synack_delay_us);
+		if (delay_us == 0) {
+			err = send_decoy_skb_net(state->net, decoy,
+						 &sent_pkts, &alloc_errs);
+			if (sent_pkts)
+				nf_preface_stat_add(decoy_packets_sent, sent_pkts);
+			if (alloc_errs)
+				nf_preface_stat_add(alloc_errors, alloc_errs);
+			if (err)
+				nf_preface_stat_inc(tx_errors);
+			else
+				nf_preface_stat_inc(inject_v6_in_synack_success);
+		} else {
+			if (enqueue_deferred_decoy(decoy, delay_us))
+				nf_preface_stat_inc(tx_errors);
+		}
 		return NF_ACCEPT;
 	}
 
@@ -948,7 +1181,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 
 	nf_preface_stat_inc(inject_v6_out_attempts);
 
-	decoy = build_decoy6(skb, ip6h, th, &err);
+	decoy = build_decoy6(skb, ip6h, th, 0U, &err);
 	if (!decoy) {
 		if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 			nf_preface_stat_inc(skipped_unsupported_packets);
@@ -957,7 +1190,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
-	err = send_decoy_skb(decoy, state, &sent_pkts, &alloc_errs);
+	err = send_decoy_skb_net(state->net, decoy, &sent_pkts, &alloc_errs);
 	if (sent_pkts)
 		nf_preface_stat_add(decoy_packets_sent, sent_pkts);
 	if (alloc_errs)
@@ -1046,12 +1279,22 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 				u64_stats_read(&s->inject_v4_out_attempts);
 			snap.inject_v4_out_success =
 				u64_stats_read(&s->inject_v4_out_success);
+			snap.inject_v4_in_synack_attempts =
+				u64_stats_read(&s->inject_v4_in_synack_attempts);
+			snap.inject_v4_in_synack_success =
+				u64_stats_read(&s->inject_v4_in_synack_success);
 			snap.inject_v6_out_attempts =
 				u64_stats_read(&s->inject_v6_out_attempts);
 			snap.inject_v6_out_success =
 				u64_stats_read(&s->inject_v6_out_success);
+			snap.inject_v6_in_synack_attempts =
+				u64_stats_read(&s->inject_v6_in_synack_attempts);
+			snap.inject_v6_in_synack_success =
+				u64_stats_read(&s->inject_v6_in_synack_success);
 			snap.decoy_packets_sent =
 				u64_stats_read(&s->decoy_packets_sent);
+			snap.deferred_queue_drops =
+				u64_stats_read(&s->deferred_queue_drops);
 			snap.skipped_done_packets =
 				u64_stats_read(&s->skipped_done_packets);
 			snap.skipped_private_packets =
@@ -1072,9 +1315,14 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 		total->observed_v6_in_synack_packets += snap.observed_v6_in_synack_packets;
 		total->inject_v4_out_attempts += snap.inject_v4_out_attempts;
 		total->inject_v4_out_success += snap.inject_v4_out_success;
+		total->inject_v4_in_synack_attempts += snap.inject_v4_in_synack_attempts;
+		total->inject_v4_in_synack_success += snap.inject_v4_in_synack_success;
 		total->inject_v6_out_attempts += snap.inject_v6_out_attempts;
 		total->inject_v6_out_success += snap.inject_v6_out_success;
+		total->inject_v6_in_synack_attempts += snap.inject_v6_in_synack_attempts;
+		total->inject_v6_in_synack_success += snap.inject_v6_in_synack_success;
 		total->decoy_packets_sent += snap.decoy_packets_sent;
+		total->deferred_queue_drops += snap.deferred_queue_drops;
 		total->skipped_done_packets += snap.skipped_done_packets;
 		total->skipped_private_packets += snap.skipped_private_packets;
 		total->skipped_oif_packets += snap.skipped_oif_packets;
@@ -1110,6 +1358,8 @@ static int stats_show(struct seq_file *m, void *v)
 		   (unsigned int)READ_ONCE(auto_mode));
 	seq_printf(m, "inbound_synack:                %u\n",
 		   (unsigned int)READ_ONCE(inbound_synack));
+	seq_printf(m, "synack_delay_us:               %u\n",
+		   READ_ONCE(synack_delay_us));
 	seq_printf(m, "skip_private:                  %u\n",
 		   (unsigned int)READ_ONCE(skip_private));
 	seq_printf(m, "enable_ipv4:                   %u\n",
@@ -1144,12 +1394,22 @@ static int stats_show(struct seq_file *m, void *v)
 		   total.inject_v4_out_attempts);
 	seq_printf(m, "inject_v4_out_success:         %llu\n",
 		   total.inject_v4_out_success);
+	seq_printf(m, "inject_v4_in_synack_attempts:  %llu\n",
+		   total.inject_v4_in_synack_attempts);
+	seq_printf(m, "inject_v4_in_synack_success:   %llu\n",
+		   total.inject_v4_in_synack_success);
 	seq_printf(m, "inject_v6_out_attempts:        %llu\n",
 		   total.inject_v6_out_attempts);
 	seq_printf(m, "inject_v6_out_success:         %llu\n",
 		   total.inject_v6_out_success);
+	seq_printf(m, "inject_v6_in_synack_attempts:  %llu\n",
+		   total.inject_v6_in_synack_attempts);
+	seq_printf(m, "inject_v6_in_synack_success:   %llu\n",
+		   total.inject_v6_in_synack_success);
 	seq_printf(m, "decoy_packets_sent:            %llu\n",
 		   total.decoy_packets_sent);
+	seq_printf(m, "deferred_queue_drops:          %llu\n",
+		   total.deferred_queue_drops);
 	seq_printf(m, "skipped_done_packets:          %llu\n",
 		   total.skipped_done_packets);
 	seq_printf(m, "skipped_private_packets:       %llu\n",
@@ -1265,6 +1525,21 @@ static void free_active_payload_sync(void)
 	kfree(old_pl);
 }
 
+static void drain_deferred_queues(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct nf_preface_deferred_q *q = per_cpu_ptr(&pcpu_deferred, cpu);
+		unsigned long flags;
+
+		hrtimer_cancel(&q->timer);
+		spin_lock_irqsave(&q->lock, flags);
+		__skb_queue_purge(&q->list);
+		spin_unlock_irqrestore(&q->lock, flags);
+	}
+}
+
 static int __init nf_preface_init(void)
 {
 	int cpu, ret;
@@ -1293,6 +1568,12 @@ static int __init nf_preface_init(void)
 		return -EINVAL;
 	}
 
+	if (!nf_preface_synack_delay_valid(synack_delay_us)) {
+		pr_err("invalid synack_delay_us=%u (must be 0..%u)\n",
+		       synack_delay_us, NF_PREFACE_SYNACK_DELAY_MAX_US);
+		return -EINVAL;
+	}
+
 	if (!observe_only && !active_tx_supported) {
 		pr_err("observe_only=0 rejected: active packet generation is disabled in this build\n");
 		return -EOPNOTSUPP;
@@ -1317,8 +1598,20 @@ static int __init nf_preface_init(void)
 
 	ct_done_mask = BIT(ct_mark_bit);
 
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
+		struct nf_preface_deferred_q *q = per_cpu_ptr(&pcpu_deferred, cpu);
+
 		u64_stats_init(&per_cpu_ptr(&pcpu_stats, cpu)->syncp);
+		spin_lock_init(&q->lock);
+		__skb_queue_head_init(&q->list);
+#ifdef NF_PREFACE_HAVE_HRTIMER_SETUP
+		hrtimer_setup(&q->timer, nf_preface_deferred_cb,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+#else
+		hrtimer_init(&q->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+		q->timer.function = nf_preface_deferred_cb;
+#endif
+	}
 
 	if (strcmp(preset, "h2c") == 0)
 		ret = set_payload_bytes(preset_h2c, sizeof(preset_h2c));
@@ -1368,10 +1661,11 @@ static int __init nf_preface_init(void)
 	}
 #endif
 
-	pr_info("loaded v%s (enabled=%u observe_only=%u auto_mode=%u inbound_synack=%u skip_private=%u oif=%s ttl=%u bad_csum=%u repeat=%u preset=%s ct_mark=0x%08x ipv4=%u ipv6=%u)\n",
+	pr_info("loaded v%s (enabled=%u observe_only=%u auto_mode=%u inbound_synack=%u synack_delay_us=%u skip_private=%u oif=%s ttl=%u bad_csum=%u repeat=%u preset=%s ct_mark=0x%08x ipv4=%u ipv6=%u)\n",
 		NF_PREFACE_VERSION, (unsigned int)enabled,
 		(unsigned int)observe_only, (unsigned int)auto_mode,
-		(unsigned int)inbound_synack, (unsigned int)skip_private,
+		(unsigned int)inbound_synack, synack_delay_us,
+		(unsigned int)skip_private,
 		oif[0] ? oif : "all-non-lo",
 		ttl, (unsigned int)bad_csum, repeat, preset, ct_done_mask,
 		(unsigned int)enable_ipv4, (unsigned int)enable_ipv6);
@@ -1394,6 +1688,7 @@ err_v4:
 #if IS_ENABLED(CONFIG_PROC_FS) || IS_ENABLED(CONFIG_IPV6)
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
 #endif
+	drain_deferred_queues();
 err_ct_v4:
 	nf_ct_netns_put(&init_net, NFPROTO_IPV4);
 err_payload:
@@ -1412,9 +1707,15 @@ static void __exit nf_preface_exit(void)
 
 #if IS_ENABLED(CONFIG_IPV6)
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v6);
-	nf_ct_netns_put(&init_net, NFPROTO_IPV6);
 #endif
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+
+	/* All hooks are unregistered; cancel timers and free queued skbs. */
+	drain_deferred_queues();
+
+#if IS_ENABLED(CONFIG_IPV6)
+	nf_ct_netns_put(&init_net, NFPROTO_IPV6);
+#endif
 	nf_ct_netns_put(&init_net, NFPROTO_IPV4);
 
 	free_active_payload_sync();

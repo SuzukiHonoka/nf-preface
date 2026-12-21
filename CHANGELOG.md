@@ -2,7 +2,27 @@
 
 All notable changes to `nf-preface` are documented in this file.
 
-## [0.2.1] - Unreleased
+## [0.2.2] - 2026-12-21
+
+### Active Inbound `SYN+ACK` Support (Non-Stealing Deferred TX)
+- **Deferred post-`SYN+ACK` injection**: enabled opt-in `inbound_synack=1` in
+  active mode (`observe_only=0`, requires `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` /
+  `ACTIVE_TX=1`) using a bounded per-CPU softirq `hrtimer` queue (`64` skbs/CPU
+  cap, `HRTIMER_MODE_REL_SOFT`, default `synack_delay_us=1000`). The real
+  `SYN+ACK` always returns `NF_ACCEPT` untouched with zero `NF_STOLEN` packet
+  stealing.
+- **New parameter & counters**: added runtime-tunable `synack_delay_us`
+  (`0..10000` µs, default `1000`), `inject_v4_in_synack_attempts/success`,
+  `inject_v6_in_synack_attempts/success`, and `deferred_queue_drops` in
+  `/proc/nf_preface/stats`.
+- **Linux 6.13+ / 7.0 portability**: added Kbuild feature detection for
+  `hrtimer_setup()` (`NF_PREFACE_HAVE_HRTIMER_SETUP`) and `ACTIVE_TX=1` build
+  switch in `Kbuild`.
+- **Clean unload**: added `drain_deferred_queues()` to cancel all per-CPU
+  hrtimers and purge queued skbs after hook unregistration on exit and init
+  rollback.
+
+## [0.2.1] - 2026-12-18
 
 ### Safety & Correctness (P0)
 - **Conservative defaults**: changed `enabled` default from `true` to `false`,

@@ -20,12 +20,13 @@
 typedef uint32_t u32;
 #endif
 
-#define NF_PREFACE_VERSION		"0.2.1"
+#define NF_PREFACE_VERSION		"0.2.2"
 #define NF_PREFACE_MAX_PAYLOAD		1400U
 #define NF_PREFACE_TTL_MAX		255U
 #define NF_PREFACE_REPEAT_MIN		1U
 #define NF_PREFACE_REPEAT_MAX		4U
 #define NF_PREFACE_CT_MARK_BIT_MAX	31U
+#define NF_PREFACE_SYNACK_DELAY_MAX_US	10000U
 #define NF_PREFACE_IP4_MIN_IHL		5U
 #define NF_PREFACE_TCP_MIN_DOFF		5U
 #define NF_PREFACE_TCP_MAX_DOFF		15U
@@ -59,17 +60,21 @@ static inline bool nf_preface_preset_valid(const char *name)
 	return strcmp(name, "ssh") == 0 || strcmp(name, "h2c") == 0;
 }
 
+static inline bool nf_preface_synack_delay_valid(unsigned int val)
+{
+	return val <= NF_PREFACE_SYNACK_DELAY_MAX_US;
+}
+
 /*
- * Active post-SYN+ACK injection is unsupported because ordering a synthetic
- * packet after the real SYN+ACK from NF_INET_POST_ROUTING cannot be done
- * synchronously without calling state->okfn() + NF_STOLEN and bypassing
- * downstream Netfilter hooks. Passive observation of inbound SYN+ACKs is safe.
+ * Active inbound SYN+ACK injection defers the synthetic packet via a bounded
+ * per-CPU softirq hrtimer so the real SYN+ACK always returns NF_ACCEPT
+ * untouched and traverses all downstream Netfilter hooks normally.
  */
 static inline bool nf_preface_mode_combination_valid(bool observe_only,
 						     bool inbound_synack)
 {
-	if (!observe_only && inbound_synack)
-		return false;
+	(void)observe_only;
+	(void)inbound_synack;
 	return true;
 }
 

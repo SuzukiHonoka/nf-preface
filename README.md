@@ -17,7 +17,7 @@ isolated environments.
 | Property | Status | Details |
 |---|---|---|
 | Ordinary SKBs untouched | **Verified (code + Linux 6.12 VM)** | Headers are read via read-only `skb_header_pointer()`; ordinary SKBs are never modified, linearized, or stolen. IPv4/IPv6 SHA-256 TCP integrity verified in CI VM. |
-| Normal Netfilter policy enforcement | **Verified (code + Linux 6.12 VM)** | Every ordinary packet returns `NF_ACCEPT`. Verified `nftables` `postrouting` drop at `INT_MAX` priority and `masquerade` NAT coexistence in CI VM. Active post-`SYN+ACK` injection (`state->okfn()` + `NF_STOLEN`) was removed. |
+| Normal Netfilter policy enforcement | **Verified (code + Linux 6.12 VM)** | Every ordinary packet returns `NF_ACCEPT`. Verified `nftables` `postrouting` drop at `INT_MAX` priority and `masquerade` NAT coexistence in CI VM. Active inbound `SYN+ACK` injection (v0.2.2+) defers synthetic packets via a bounded per-CPU softirq `hrtimer` without stealing `SYN+ACK`. |
 | Unrelated flow & conntrack isolation | **Guaranteed by code** | `ct->mark` is never modified in passive mode or on non-TCP, private/non-unicast, wrong-`oif`, or unconfirmed flows. |
 | Parameter validation & range safety | **Verified (unit + KUnit + VM)** | Load-time and runtime `module_param_cb` validators reject invalid `preset`, `ttl`, `repeat`, `ct_mark_bit`, `oif`, and active mode (`observe_only=0`) in default builds. |
 | Address classification & TCP bounds | **Verified (141 host + 4 KUnit tests)** | Boundary tests cover RFC 1918, CGNAT, loopback, link-local, ULA, multicast, TEST-NET-1/2/3, and malformed TCP `doff`/truncated packets. |
@@ -78,7 +78,7 @@ sudo rmmod nf_preface
 ### DKMS Installation
 
 ```bash
-VER="0.2.1"
+VER="0.2.2"
 sudo mkdir -p "/usr/src/nf-preface-${VER}"
 sudo cp Makefile Kbuild dkms.conf nf_preface.c nf_preface_logic.h "/usr/src/nf-preface-${VER}/"
 sudo dkms add -m nf-preface -v "${VER}"

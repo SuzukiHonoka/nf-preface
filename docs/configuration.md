@@ -10,9 +10,10 @@ state.
 | Parameter | Default | Runtime Writable | Validation / Semantics |
 |---|---|:---:|---|
 | `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = hook exits immediately on first check. |
-| `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). Setting `0` is rejected with `-EOPNOTSUPP` in default builds unless compiled with `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` (and always rejected if `inbound_synack=1`). |
+| `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). Setting `0` is rejected with `-EOPNOTSUPP` in default builds unless compiled with `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` (`make ACTIVE_TX=1`). |
 | `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows automatically; `0` = match only packets with `skb->mark == fwmark`. |
-| `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`. Rejected with `-EOPNOTSUPP` when `observe_only=0`. |
+| `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`, or schedule a deferred post-`SYN+ACK` synthetic packet (`seq = synack.seq + 1`) when `observe_only=0`. |
+| `synack_delay_us` | `1000` | Yes (`0644`) | Delay in microseconds (`0..10000`) before sending an active inbound `SYN+ACK` decoy via per-CPU softirq `hrtimer` (`0` = transmit immediately via `dst_output()`). |
 | `skip_private` | `1` (`true`) | Yes (`0644`) | `1` = skip RFC 1918, CGNAT (`100.64.0.0/10`), link-local, ULA, documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), benchmarking, discard, and local NAT64 destinations. Note: loopback, unspecified, multicast, and broadcast are **always** skipped even when `skip_private=0`. |
 | `enable_ipv4` | `1` (`true`) | Yes (`0644`) | Enable IPv4 `POST_ROUTING` hook processing. |
 | `enable_ipv6` | `1` if `CONFIG_IPV6` else `0` | Yes (`0644`) | Enable IPv6 `POST_ROUTING` hook processing. Setting `1` on an IPv4-only kernel is rejected with `-EOPNOTSUPP`. |
@@ -70,9 +71,14 @@ unloaded and reloaded):
 | `observed_v6_in_synack_packets` | packets | Eligible inbound IPv6 `SYN+ACK` packets observed (`observe_only=1`, `inbound_synack=1`). |
 | `inject_v4_out_attempts` | flow attempts | Outbound IPv4 flows where active injection was attempted after claiming the flow. |
 | `inject_v4_out_success` | flows | Outbound IPv4 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
+| `inject_v4_in_synack_attempts` | flow attempts | Inbound IPv4 `SYN+ACK` flows where active injection was attempted (`inbound_synack=1`). |
+| `inject_v4_in_synack_success` | flows | Inbound IPv4 `SYN+ACK` flows where synthetic packet transmission succeeded. |
 | `inject_v6_out_attempts` | flow attempts | Outbound IPv6 flows where active injection was attempted after claiming the flow. |
 | `inject_v6_out_success` | flows | Outbound IPv6 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
+| `inject_v6_in_synack_attempts` | flow attempts | Inbound IPv6 `SYN+ACK` flows where active injection was attempted (`inbound_synack=1`). |
+| `inject_v6_in_synack_success` | flows | Inbound IPv6 `SYN+ACK` flows where synthetic packet transmission succeeded. |
 | `decoy_packets_sent` | packets | Total synthetic packets successfully transmitted (scales with `repeat`). |
+| `deferred_queue_drops` | packets | Deferred inbound `SYN+ACK` decoys dropped because the per-CPU queue reached its 64-skb cap. |
 | `skipped_done_packets` | packets | Packets exited early in active mode because `ct->mark` already had `ct_done_mask` set. |
 | `skipped_private_packets` | packets | Packets skipped due to non-unicast or private destination address. |
 | `skipped_oif_packets` | packets | Packets skipped due to loopback or non-matching `oif`. |

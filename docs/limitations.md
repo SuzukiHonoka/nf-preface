@@ -1,21 +1,20 @@
 # Known Limitations and Non-Goals
 
-## 1. Active Post-`SYN+ACK` Injection Removed
+## 1. Active Post-`SYN+ACK` Injection Timing (Deferred Softirq Queue)
 
 In v0.2.0, `inbound_synack=1` transmitted the real `SYN+ACK` directly via
 `state->okfn(state->net, state->sk, skb)` and returned `NF_STOLEN` so a
-synthetic packet could follow immediately behind it.
+synthetic packet could follow immediately behind it, which bypassed downstream
+`POST_ROUTING` hooks.
 
-This violated fundamental Netfilter invariants:
-- Any `NF_INET_POST_ROUTING` hook with priority `> NF_IP_PRI_LAST - 1`
-  (including `NF_IP_PRI_CONNTRACK_CONFIRM`, `NF_IP_PRI_SELINUX_LAST`, and
-  `nftables` chains at `INT_MAX`) was completely bypassed for `SYN+ACK` packets.
-- The return value of `state->okfn()` (`NET_XMIT_DROP`, `NET_XMIT_CN`, errors)
-  was discarded because `NF_STOLEN` reports `0` to the caller.
-
-In v0.2.1, `state->okfn()` on ordinary packets and `NF_STOLEN` have been
-removed. `inbound_synack=1` is accepted **only** in passive observation mode
-(`observe_only=1`) and rejected with `-EOPNOTSUPP` in active mode.
+Since v0.2.1, `state->okfn()` on ordinary packets and `NF_STOLEN` have been
+removed. In v0.2.2+, opt-in active `inbound_synack=1` (when compiled with
+`ACTIVE_TX=1` / `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX`) instead defers the
+synthetic `PSH+ACK` via a bounded per-CPU softirq `hrtimer` queue (`64` skbs/CPU
+cap, default `synack_delay_us=1000` µs), allowing the real `SYN+ACK` to return
+`NF_ACCEPT` untouched through all downstream Netfilter hooks. Under extreme
+inbound `SYN+ACK` floods exceeding the per-CPU cap, excess decoys are dropped
+(`deferred_queue_drops`) without affecting real `SYN+ACK` delivery.
 
 ## 2. Active Mode TCP Stream Corruption Risk
 

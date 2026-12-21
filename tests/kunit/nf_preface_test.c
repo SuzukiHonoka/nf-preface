@@ -131,10 +131,15 @@ static void test_config_validation(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, nf_preface_preset_valid("tls"));
 	KUNIT_EXPECT_FALSE(test, nf_preface_preset_valid(NULL));
 
+	KUNIT_EXPECT_TRUE(test, nf_preface_synack_delay_valid(0));
+	KUNIT_EXPECT_TRUE(test, nf_preface_synack_delay_valid(1000));
+	KUNIT_EXPECT_TRUE(test, nf_preface_synack_delay_valid(10000));
+	KUNIT_EXPECT_FALSE(test, nf_preface_synack_delay_valid(10001));
+
 	KUNIT_EXPECT_TRUE(test, nf_preface_mode_combination_valid(true, false));
 	KUNIT_EXPECT_TRUE(test, nf_preface_mode_combination_valid(true, true));
 	KUNIT_EXPECT_TRUE(test, nf_preface_mode_combination_valid(false, false));
-	KUNIT_EXPECT_FALSE(test, nf_preface_mode_combination_valid(false, true));
+	KUNIT_EXPECT_TRUE(test, nf_preface_mode_combination_valid(false, true));
 }
 
 static void test_tcp_validation(struct kunit *test)
