@@ -6,26 +6,32 @@ isolated environments.
 
 > **Conservative defaults (v0.2.1+):** `nf_preface` loads **disabled**
 > (`enabled=0`) and defaults to **read-only passive observation**
-> (`observe_only=1`). Active packet generation (`observe_only=0`) is disabled
-> in default builds (`-EOPNOTSUPP`) unless explicitly compiled with
-> `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` for isolated, authorized lab/VM testing.
+> (`observe_only=1`). In standard builds, all active packet-generation and
+> deferred `hrtimer` code/state is **excluded at compile time** (`observe_only=0`
+> returns `-EOPNOTSUPP`). Experimental active mode requires explicitly compiling
+> with `make ACTIVE_TX=1` for isolated, authorized lab/VM testing only.
 
 ---
 
-## Design Guarantees vs. Tested Properties vs. Limitations
+## Design Guarantees vs. Verified Properties vs. Limitations
+
+> **Verification scope:** Passive mode (standard build) and experimental
+> `ACTIVE_TX=1` builds are verified separately in `.github/workflows/ci.yml`.
+> Do not assume properties verified for passive mode apply to experimental
+> active packet generation unless explicitly verified on the same commit.
 
 | Property | Status | Details |
 |---|---|---|
-| Ordinary SKBs untouched | **Verified (code + Linux 6.12 VM)** | Headers are read via read-only `skb_header_pointer()`; ordinary SKBs are never modified, linearized, or stolen. IPv4/IPv6 SHA-256 TCP integrity verified in CI VM. |
-| Normal Netfilter policy enforcement | **Verified (code + Linux 6.12 VM)** | Every ordinary packet returns `NF_ACCEPT`. Verified `nftables` `postrouting` drop at `INT_MAX` priority and `masquerade` NAT coexistence in CI VM. Active inbound `SYN+ACK` injection (v0.2.2+) defers synthetic packets via a bounded per-CPU softirq `hrtimer` without stealing `SYN+ACK`. |
+| Standard build excludes active TX/timers | **Guaranteed by code** | Without `ACTIVE_TX=1`, per-CPU deferred queues, `hrtimer`s, spinlocks, and synthetic SKB TX code are compiled out completely. |
+| Ordinary SKBs untouched | **Verified (code + Linux 6.12 VM + Linux 7.0 host)** | Headers are read via read-only `skb_header_pointer()`; ordinary SKBs are never modified, linearized, or stolen. IPv4/IPv6 SHA-256 TCP integrity verified in CI VM. |
+| Normal Netfilter policy enforcement | **Verified (code + Linux 6.12 VM)** | Every ordinary packet returns `NF_ACCEPT`. Verified with a live TCP listener against an `nftables` `postrouting` `INT_MAX` `counter drop` rule (asserting `TimeoutError`, `packets > 0`, and restored reachability after rule removal) plus `masquerade` NAT coexistence. |
 | Unrelated flow & conntrack isolation | **Guaranteed by code** | `ct->mark` is never modified in passive mode or on non-TCP, private/non-unicast, wrong-`oif`, or unconfirmed flows. |
-| Parameter validation & range safety | **Verified (unit + KUnit + VM)** | Load-time and runtime `module_param_cb` validators reject invalid `preset`, `ttl`, `repeat`, `ct_mark_bit`, `oif`, and active mode (`observe_only=0`) in default builds. |
-| Address classification & TCP bounds | **Verified (141 host + 4 KUnit tests)** | Boundary tests cover RFC 1918, CGNAT, loopback, link-local, ULA, multicast, TEST-NET-1/2/3, and malformed TCP `doff`/truncated packets. |
-| Memory safety, locking & concurrency | **Verified in Linux 6.12 VM (CI)** | Zero KASAN, UBSAN, lockdep, `DEBUG_PREEMPT`, `kmemleak`, or `nf_preface` KCSAN errors across integration, concurrent config/traffic stress, and 10 load/unload cycles. |
-| Hardware offloads (TSO/GSO/GRO/TX-csum) | **Design property (bare-metal NIC test pending)** | Ordinary SKBs are not linearized or mutated. Validate on target physical NICs with `ethtool -k` and `scripts/benchmark.sh`. |
+| Parameter validation & range safety | **Verified (146 host + 4 KUnit + VM)** | Load-time and runtime `module_param_cb` validators reject invalid `preset`, `ttl`, `repeat`, `synack_delay_us`, `ct_mark_bit`, `oif`, and `observe_only=0` in standard builds. |
+| Memory safety, locking & concurrency | **CI-verified per build profile** | Standard passive build and `ACTIVE_TX=1` deferred-timer build are each tested in Linux 6.12 KVM VMs under `KASAN+UBSAN+lockdep+kmemleak` and `KCSAN+UBSAN+lockdep`. |
+| Hardware offloads (TSO/GSO/GRO/TX-csum) | **Observed intact on Linux 7.0 (`bond0`)** | Verified `tx-checksumming`, `TSO`, `GSO`, `GRO` remain `on` under passive observation on bare-metal Ubuntu Linux `7.0.0-43-generic`; high-rate bare-metal NIC throughput profiling (`perf`/`mpstat`) still pending. |
 | Netfilter flowtable coexistence | **Assumption (unverified)** | Hook runs on `POST_ROUTING`; explicit `nft flow offload` regression testing is still pending. |
-| Performance overhead | **Measured in Linux 6.12 VM (bare-metal pending)** | Isolated `veth` KVM benchmark: `71.247 Gbps` unloaded (no conntrack) vs `63.838 Gbps` loaded-disabled (conntrack active via `nf_ct_netns_get`) vs `63.623 Gbps` passive observation (~0.3% delta over loaded-disabled). See [docs/benchmarks.md](docs/benchmarks.md). |
-| Active packet generation (`observe_only=0`) | **Disabled in default builds (`-EOPNOTSUPP`)** | Unverified at runtime; requires explicit compile-time `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` opt-in for isolated lab use. If a valid-checksum synthetic packet reaches a peer within `ttl` hops, it will corrupt the TCP stream. |
+| Performance overhead | **Measured in Linux 6.12 VM & Linux 7.0 WAN link** | See [docs/benchmarks.md](docs/benchmarks.md) for exact isolated VM (`veth`) and bare-metal WAN `iperf3` measurements. |
+| Experimental `ACTIVE_TX=1` (`observe_only=0`) | **Opt-in experimental only** | Compiled out of standard builds. When built with `ACTIVE_TX=1`, disabling `enabled`, `inbound_synack`, `enable_ipv4/6`, or returning to `observe_only=1` cancels/purges pending deferred queues and rechecks flags before TX. Valid-checksum decoys reaching peers within `ttl` hops will corrupt TCP streams. |
 | Payload validation | **Arbitrary opaque bytes** | `/proc/nf_preface/payload` (`0600`, `CAP_NET_ADMIN`) stores arbitrary bytes (`1..1400`); no kernel-side protocol grammar validation is performed. |
 
 ---

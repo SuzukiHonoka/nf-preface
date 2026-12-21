@@ -4,7 +4,34 @@ All notable changes to `nf-preface` are documented in this file.
 
 ## [0.2.2] - 2026-12-21
 
-### Active Inbound `SYN+ACK` Support (Non-Stealing Deferred TX)
+### Hardening & Verification Fixes
+- **Strict compile-time isolation**: compiled out all experimental active TX
+  functions, per-CPU deferred queues, spinlocks, and `hrtimer` setup/teardown
+  from standard builds (included only when built with `ACTIVE_TX=1`).
+- **Safe disable & unload semantics**: rechecked `enabled`, `observe_only`,
+  `inbound_synack`, `enable_ipv4/6`, and `dst->obsolete` inside
+  `nf_preface_deferred_cb()` and `enqueue_deferred_decoy()`; immediately cancel
+  and purge pending deferred queues on runtime disable (`enabled=0`,
+  `observe_only=1`, `inbound_synack=0`, `enable_ipv4/6=0`) guarded by
+  `deferred_ready`; armed timers on `!hrtimer_active(&q->timer)`; ordered
+  `nf_preface_init()` `err_cleanup` so hooks unregister and deferred queues
+  drain before `nf_ct_netns_put()`.
+- **CI & release engineering**:
+  - Replaced `KBUILD_MODPOST_WARN=1` in header-only matrix jobs with object
+    builds + strict `scripts/check_exports.py` symbol-export verification.
+  - Expanded kernel matrix to Linux `6.6.166`, `6.12.123` (x86_64 GCC/Clang,
+    IPv4-only, and `arm64` cross-compile), `6.18.70`, and `7.0` for both
+    standard and `ACTIVE_TX=1` builds.
+  - Fixed firewall test false-positive in `tests/integration/run_integration.sh`
+    (live TCP listener + `TimeoutError` + `nft` counter assertion + restored
+    connectivity check) and added `ACTIVE_TX=1` runtime + disable-stops-TX tests
+    across standard VM, KASAN/kmemleak, and KCSAN debug kernels.
+  - Pinned all CI actions/tools (`actions/checkout` v7.0.1, `upload-artifact`
+    v7.0.2, `actionlint` 1.7.7 SHA-256, `checkpatch.pl` v6.12 SHA,
+    `virtme-ng==1.42`) and gated `release.yml` on full `ci.yml` via
+    `workflow_call`.
+
+### Active Inbound `SYN+ACK` Support (Non-Stealing Deferred TX, `ACTIVE_TX=1`)
 - **Deferred post-`SYN+ACK` injection**: enabled opt-in `inbound_synack=1` in
   active mode (`observe_only=0`, requires `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` /
   `ACTIVE_TX=1`) using a bounded per-CPU softirq `hrtimer` queue (`64` skbs/CPU

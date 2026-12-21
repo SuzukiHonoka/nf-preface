@@ -63,4 +63,13 @@ sudo TARGET_HOST=10.200.2.2 IFACE=eth0 DURATION=15 ITERS=5 STREAMS=4 \
 **Interpretation & Caveats**:
 - Across both runs, `01_unloaded` -> `02_loaded_disabled` drops by ~5–10% because loading `nf_preface.ko` calls `nf_ct_netns_get()`, which activates `nf_conntrack` hooks in `init_net` on a clean VM that had no prior stateful firewall rules. On hosts that already run stateful `nftables`/`iptables`/NAT, `nf_conntrack` is already active in the unloaded baseline.
 - Incremental overhead of `03_passive_observe` vs. `02_loaded_disabled` was ~0.34%–0.44% across the two runs (within VM run-to-run variance).
-- Absolute throughput differs across CI runs due to underlying shared GitHub Actions runner CPU hardware; compare only within the same run. Physical NIC hardware offload and `perf`/`mpstat` measurements on bare-metal hardware remain pending.
+- Absolute throughput differs across CI runs due to underlying shared GitHub Actions runner CPU hardware; compare only within the same run.
+
+### Bare-Metal Linux `7.0.0-43-generic` WAN Test (v0.2.1 standard build, 2026-12-18)
+
+- **Environment**: Bare-metal Ubuntu `x86_64` host running Linux `7.0.0-43-generic`, `oif=bond0`, NIC offloads enabled (`tx-checksumming: on`, `TSO: on`, `GSO: on`, `GRO: on`), `iperf3` client over WAN (`3 x 5s`, 2 streams, upload and `-R` reverse download).
+- **Results**:
+  - `01_unloaded`: upload median `619.99 Mbps` (`617.41–622.79`), download `-R` median `51.62 Mbps` (`48.71–64.20`)
+  - `02_loaded_disabled` (`enabled=0`): upload median `620.20 Mbps` (`455.64–627.98`), download `-R` median `48.31 Mbps` (`47.76–70.63`)
+  - `03_passive_observe` (`enabled=1 observe_only=1 inbound_synack=1`): upload median `624.27 Mbps` (`617.40–626.80`), download `-R` median `51.90 Mbps` (`48.48–69.19`), `alloc_errors=0`, `tx_errors=0`, NIC offloads intact.
+- **Limitation**: WAN link rate (~620 Mbps) does not saturate CPU; high-rate local 10G+ bare-metal NIC `perf`/`mpstat` overhead profiling remains pending.

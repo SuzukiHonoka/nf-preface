@@ -9,6 +9,7 @@ on:
     # Weekly regression and debug-kernel validation (Sundays at 04:00 UTC)
     - cron: '0 4 * * 0'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -22,16 +23,21 @@ jobs:
     name: Coding style, actionlint & shellcheck
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install lint tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
 
-      - name: Validate workflows with actionlint
+      - name: Validate workflows with pinned actionlint (SHA-256 verified)
         run: |
-          curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash -s -- 1.7.7 /tmp
+          AL_VER="1.7.7"
+          AL_SHA="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${AL_VER}/actionlint_${AL_VER}_linux_amd64.tar.gz" \
+            -o /tmp/actionlint.tar.gz
+          echo "${AL_SHA}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
           /tmp/actionlint -verbose
 
       - name: Check version consistency
@@ -42,16 +48,18 @@ jobs:
           test -n "${HDR_VER}"
           test "${HDR_VER}" = "${DKMS_VER}"
 
-      - name: Shell script lint
+      - name: Shell & Python script lint
         run: |
           bash -n tests/integration/run_integration.sh scripts/benchmark.sh
-          shellcheck tests/integration/run_integration.sh scripts/benchmark.sh
+          shellcheck -S info tests/integration/run_integration.sh scripts/benchmark.sh
+          python3 -m py_compile scripts/check_exports.py
 
-      - name: Checkpatch
+      - name: Checkpatch (pinned to Linux v6.12 commit SHA)
         run: |
-          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/checkpatch.pl -o /tmp/checkpatch.pl
-          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/spelling.txt -o /tmp/spelling.txt
-          curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/const_structs.checkpatch -o /tmp/const_structs.checkpatch
+          LINUX_SHA="adc218676eef25575469234709c2d87185ca223a"
+          curl -fsSL "https://raw.githubusercontent.com/torvalds/linux/${LINUX_SHA}/scripts/checkpatch.pl" -o /tmp/checkpatch.pl
+          curl -fsSL "https://raw.githubusercontent.com/torvalds/linux/${LINUX_SHA}/scripts/spelling.txt" -o /tmp/spelling.txt
+          curl -fsSL "https://raw.githubusercontent.com/torvalds/linux/${LINUX_SHA}/scripts/const_structs.checkpatch" -o /tmp/const_structs.checkpatch
           chmod +x /tmp/checkpatch.pl
           /tmp/checkpatch.pl \
             --no-tree --max-line-length=100 --ignore=SPDX_LICENSE_TAG,FILE_PATH_CHANGES \
@@ -61,7 +69,7 @@ jobs:
     name: Host unit tests (GCC + Clang ASan/UBSan)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install compilers
         run: |
@@ -77,68 +85,92 @@ jobs:
           make test-unit HOST_CC=clang HOST_CFLAGS="-std=c11 -Wall -Wextra -Werror -Wpedantic -O2 -fsanitize=address,undefined"
 
   build-gcc:
-    name: GCC distro kernel build & Sparse
+    name: GCC distro kernel build & Sparse (standard + ACTIVE_TX)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install kernel headers, GCC and Sparse
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential sparse "linux-headers-$(uname -r)"
 
-      - name: Build module with GCC (W=1)
+      - name: Build & Sparse check (standard build, W=1 C=2)
         run: |
           make check
           make clean
-
-      - name: Static analysis with Sparse (C=2 W=1)
-        run: |
           make sparse
           make clean
 
+      - name: Build & Sparse check (ACTIVE_TX=1 build, W=1 C=2)
+        run: |
+          make check KBUILD_EXTRA_ARGS="ACTIVE_TX=1"
+          make clean
+          make sparse KBUILD_EXTRA_ARGS="ACTIVE_TX=1"
+          make clean
+
   kernel-matrix:
-    name: Kernel matrix (${{ matrix.kver }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
+    name: Kernel matrix (${{ matrix.kver }}, ${{ matrix.arch }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
-          - kver: "6.6.68"
+          - kver: "6.6.166"
+            arch: "x86_64"
             toolchain: "gcc"
             cfg: "ipv6"
-          - kver: "6.12.10"
+          - kver: "6.12.123"
+            arch: "x86_64"
             toolchain: "gcc"
             cfg: "ipv6"
-          - kver: "6.12.10"
+          - kver: "6.12.123"
+            arch: "x86_64"
             toolchain: "gcc"
             cfg: "ipv4-only"
-          - kver: "6.12.10"
+          - kver: "6.12.123"
+            arch: "x86_64"
             toolchain: "clang"
             cfg: "ipv6"
+          - kver: "6.12.123"
+            arch: "arm64"
+            toolchain: "gcc"
+            cfg: "ipv6"
+          - kver: "6.18.70"
+            arch: "x86_64"
+            toolchain: "gcc"
+            cfg: "ipv6"
+          - kver: "7.0"
+            arch: "x86_64"
+            toolchain: "gcc"
+            cfg: "ipv6"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install kernel build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
-            build-essential clang lld llvm
+            build-essential clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Prepare kernel headers (${{ matrix.kver }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
+      - name: Prepare kernel headers (${{ matrix.kver }}, ${{ matrix.arch }}, ${{ matrix.toolchain }}, ${{ matrix.cfg }})
         run: |
           KVER="${{ matrix.kver }}"
           MAJOR="${KVER%%.*}"
-          LLVM_ARG=""
+          MAKE_ARGS=""
           if [ "${{ matrix.toolchain }}" = "clang" ]; then
-            LLVM_ARG="LLVM=1"
+            MAKE_ARGS="LLVM=1"
+          fi
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            MAKE_ARGS="${MAKE_ARGS} ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
           fi
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${KVER}.tar.xz" \
             -o "/tmp/linux-${KVER}.tar.xz"
           tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
           cd "/tmp/linux-${KVER}"
-          make ${LLVM_ARG} defconfig
+          # shellcheck disable=SC2086
+          make ${MAKE_ARGS} defconfig
           ./scripts/config --enable CONFIG_MODULES
           ./scripts/config --enable CONFIG_NETFILTER
           ./scripts/config --enable CONFIG_NETFILTER_ADVANCED
@@ -151,25 +183,48 @@ jobs:
           else
             ./scripts/config --enable CONFIG_IPV6
           fi
-          make ${LLVM_ARG} olddefconfig
+          # shellcheck disable=SC2086
+          make ${MAKE_ARGS} olddefconfig
           grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
-          make ${LLVM_ARG} -j"$(nproc)" modules_prepare
+          # shellcheck disable=SC2086
+          make ${MAKE_ARGS} -j"$(nproc)" modules_prepare
 
-      - name: Build module and KUnit tests against Linux ${{ matrix.kver }}
+      - name: Compile standard & ACTIVE_TX objects + KUnit and verify kernel exports
         run: |
           KDIR="/tmp/linux-${{ matrix.kver }}"
-          LLVM_ARG=""
+          MAKE_ARGS=""
+          NM_BIN="nm"
           if [ "${{ matrix.toolchain }}" = "clang" ]; then
-            LLVM_ARG="LLVM=1"
+            MAKE_ARGS="LLVM=1"
+            NM_BIN="llvm-nm"
           fi
-          make KDIR="$KDIR" KBUILD_EXTRA_ARGS="${LLVM_ARG} KBUILD_MODPOST_WARN=1" check
-          make -C "$KDIR" M="${PWD}/tests/kunit" ${LLVM_ARG} KBUILD_MODPOST_WARN=1 W=1 modules
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            MAKE_ARGS="${MAKE_ARGS} ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
+            NM_BIN="aarch64-linux-gnu-nm"
+          fi
+
+          # 1. Standard build (passive-only, zero active-TX/hrtimer state)
+          # shellcheck disable=SC2086
+          make -C "$KDIR" M="${PWD}" ${MAKE_ARGS} W=1 nf_preface.o
+          python3 scripts/check_exports.py "$KDIR" nf_preface.o "$NM_BIN"
+          rm -f nf_preface.o .nf_preface.o.cmd
+
+          # 2. Experimental ACTIVE_TX=1 build (verifies hrtimer_init vs hrtimer_setup)
+          # shellcheck disable=SC2086
+          make -C "$KDIR" M="${PWD}" ${MAKE_ARGS} ACTIVE_TX=1 W=1 nf_preface.o
+          python3 scripts/check_exports.py "$KDIR" nf_preface.o "$NM_BIN"
+          rm -f nf_preface.o .nf_preface.o.cmd
+
+          # 3. KUnit object build
+          # shellcheck disable=SC2086
+          make -C "$KDIR" M="${PWD}/tests/kunit" ${MAKE_ARGS} W=1 nf_preface_test.o
+          python3 scripts/check_exports.py "$KDIR" tests/kunit/nf_preface_test.o "$NM_BIN"
 
   dkms:
     name: DKMS lifecycle validation
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install DKMS and kernel headers
         run: |
@@ -190,24 +245,24 @@ jobs:
           sudo rm -rf "${SRC_DIR}"
 
   vm-integration:
-    name: Isolated VM (KUnit, integration & benchmark)
+    name: Isolated VM (KUnit, standard + ACTIVE_TX integration & benchmark)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install QEMU, virtme-ng and net tools
+      - name: Install QEMU, pinned virtme-ng and net tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
             build-essential qemu-system-x86 python3-pip iproute2 nftables \
             iperf3 sysstat ethtool kmod
-          pip3 install --break-system-packages virtme-ng
+          pip3 install --break-system-packages "virtme-ng==1.42"
 
-      - name: Build minimal Linux 6.12.10 VM kernel and modules
+      - name: Build Linux 6.12.123 VM kernel and standard + ACTIVE_TX modules
         run: |
-          KVER="6.12.10"
+          KVER="6.12.123"
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" \
             -o "/tmp/linux-${KVER}.tar.xz"
           tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
@@ -238,21 +293,49 @@ jobs:
           grep -q '^CONFIG_KUNIT=y$' .config
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
+          # Build standard module and save copy
           make KDIR="/tmp/linux-${KVER}" check
+          cp nf_preface.ko /tmp/nf_preface_std.ko
+          make KDIR="/tmp/linux-${KVER}" clean
+          # Build ACTIVE_TX=1 module and save copy
+          make KDIR="/tmp/linux-${KVER}" KBUILD_EXTRA_ARGS="ACTIVE_TX=1" check
+          cp nf_preface.ko /tmp/nf_preface_active.ko
+          make KDIR="/tmp/linux-${KVER}" clean
+          cp /tmp/nf_preface_std.ko nf_preface.ko
+          # Build KUnit module
           make -C "/tmp/linux-${KVER}" M="${PWD}/tests/kunit" W=1 modules
 
-      - name: Run KUnit, isolated VM integration suite, and benchmark
+      - name: Run KUnit, standard integration, ACTIVE_TX integration, and benchmark
         run: |
-          KVER="6.12.10"
+          KVER="6.12.123"
+          mkdir -p artifacts/vm-integration
           if [ -e /dev/kvm ]; then
             sudo chmod 666 /dev/kvm
           fi
           ls -la /dev/kvm || true
           vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 2G --cpus 2 -- \
-            bash -lc "cd '${PWD}' && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh && SELF_TEST_NETNS=1 DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh"
+            bash -lc "
+              set -euo pipefail
+              cd '${PWD}'
+              NF_PREFACE_ISOLATED_VM=1 EXPECT_ACTIVE_TX=0 MODULE_PATH=/tmp/nf_preface_std.ko \
+                ./tests/integration/run_integration.sh 2>&1 | tee artifacts/vm-integration/std_integration.log
+              NF_PREFACE_ISOLATED_VM=1 EXPECT_ACTIVE_TX=1 MODULE_PATH=/tmp/nf_preface_active.ko \
+                ./tests/integration/run_integration.sh 2>&1 | tee artifacts/vm-integration/active_tx_integration.log
+              SELF_TEST_NETNS=1 MODULE_PATH=/tmp/nf_preface_std.ko OUT_DIR=artifacts/vm-integration/bench \
+                DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh 2>&1 | tee artifacts/vm-integration/bench.log
+            "
+
+      - name: Upload VM integration and benchmark diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-integration-diagnostics
+          path: artifacts/vm-integration
+          retention-days: 14
+          if-no-files-found: ignore
 
   debug-kernel:
-    name: Debug kernel (${{ matrix.profile }})
+    name: Debug kernel (${{ matrix.profile }}, standard + ACTIVE_TX)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -262,7 +345,7 @@ jobs:
           - kasan-ubsan-lockdep-kmemleak
           - kcsan-ubsan-lockdep
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build and VM dependencies
         run: |
@@ -270,11 +353,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves zstd xz-utils \
             build-essential qemu-system-x86 python3-pip iproute2 nftables kmod
-          pip3 install --break-system-packages virtme-ng
+          pip3 install --break-system-packages "virtme-ng==1.42"
 
-      - name: Build Linux 6.12.10 debug kernel (${{ matrix.profile }}) and run tests
+      - name: Build Linux 6.12.123 debug kernel (${{ matrix.profile }}) and run standard + ACTIVE_TX tests
         run: |
-          KVER="6.12.10"
+          KVER="6.12.123"
+          mkdir -p "artifacts/debug-${{ matrix.profile }}"
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" \
             -o "/tmp/linux-${KVER}.tar.xz"
           tar -xf "/tmp/linux-${KVER}.tar.xz" -C /tmp
@@ -327,9 +411,31 @@ jobs:
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
           make KDIR="/tmp/linux-${KVER}" check
+          cp nf_preface.ko /tmp/nf_preface_std.ko
+          make KDIR="/tmp/linux-${KVER}" clean
+          make KDIR="/tmp/linux-${KVER}" KBUILD_EXTRA_ARGS="ACTIVE_TX=1" check
+          cp nf_preface.ko /tmp/nf_preface_active.ko
+          make KDIR="/tmp/linux-${KVER}" clean
           make -C "/tmp/linux-${KVER}" M="${PWD}/tests/kunit" W=1 modules
           if [ -e /dev/kvm ]; then
             sudo chmod 666 /dev/kvm
           fi
           vng --run "/tmp/linux-${KVER}/arch/x86/boot/bzImage" --user root --memory 3G --cpus 2 -- \
-            bash -lc "cd '${PWD}' && mount -t debugfs none /sys/kernel/debug 2>/dev/null || true && NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh"
+            bash -lc "
+              set -euo pipefail
+              cd '${PWD}'
+              mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+              NF_PREFACE_ISOLATED_VM=1 EXPECT_ACTIVE_TX=0 MODULE_PATH=/tmp/nf_preface_std.ko \
+                ./tests/integration/run_integration.sh 2>&1 | tee 'artifacts/debug-${{ matrix.profile }}/std.log'
+              NF_PREFACE_ISOLATED_VM=1 EXPECT_ACTIVE_TX=1 MODULE_PATH=/tmp/nf_preface_active.ko \
+                ./tests/integration/run_integration.sh 2>&1 | tee 'artifacts/debug-${{ matrix.profile }}/active_tx.log'
+            "
+
+      - name: Upload debug kernel diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-${{ matrix.profile }}-diagnostics
+          path: artifacts/debug-${{ matrix.profile }}
+          retention-days: 14
+          if-no-files-found: ignore

@@ -26,21 +26,21 @@ Optional kernel options handled cleanly at compile time:
 > `#if LINUX_VERSION_CODE` conditionals, but have not yet been executed in CI
 > for v0.2.1.
 
-| Linux Kernel | Support Tier | Compiler / Config | Verification Status (v0.2.1) |
+| Linux Kernel | Support Tier | Compiler / Config | Verification Status (v0.2.2) |
 |---|---|---|---|
 | Linux 6.1 LTS | Optional legacy | GCC / Clang | **Intended (unverified)** |
-| Linux 6.6 LTS (`6.6.68`) | Required | GCC (`W=1`), IPv6 | **Verified compile (CI)** (`nf_preface.ko` + KUnit) |
-| Linux 6.12 LTS (`6.12.10`) | Required | GCC (`W=1`), IPv6 & IPv4-only; Clang (`LLVM=1`, `W=1`) | **Verified compile + runtime (CI)**: KUnit 4/4, isolated VM integration, NAT, `INT_MAX` firewall, KASAN+UBSAN+lockdep+kmemleak, KCSAN+UBSAN+lockdep, VM benchmark |
-| Ubuntu 24.04 distro kernel | Required | GCC (`W=1`), Sparse (`C=2 W=1`), DKMS | **Verified compile + Sparse + DKMS (CI)** |
-| Linux 6.18 | Required | GCC / Clang | **Intended (unverified)** |
-| Linux 7.0 | Required | GCC / Clang | **Intended (unverified for v0.2.1)**; baseline v0.2.0 built on `7.0.0-43-generic` |
+| Linux 6.6 LTS (`6.6.166`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_init`) | **CI matrix target** (`nf_preface.o` + export audit + KUnit) |
+| Linux 6.12 LTS (`6.12.123`) | Required | GCC (`W=1`, IPv6/IPv4-only/`arm64`), Clang (`LLVM=1`), standard + `ACTIVE_TX=1` | **CI matrix + full VM runtime** (KUnit 4/4, standard + `ACTIVE_TX=1` integration, NAT, real-listener `INT_MAX` firewall, KASAN+UBSAN+lockdep+kmemleak, KCSAN+UBSAN+lockdep, VM benchmark) |
+| Ubuntu 24.04 distro kernel | Required | GCC (`W=1`), Sparse (`C=2 W=1`, standard + `ACTIVE_TX=1`), DKMS | **CI verified** |
+| Linux 6.18 LTS (`6.18.70`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_setup`) | **CI matrix target** (`nf_preface.o` + export audit + KUnit) |
+| Linux 7.0 (`7.0`, Ubuntu `7.0.0-43/48-generic`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_setup`) | **CI matrix target**; v0.2.1 passive build + DKMS MOK signing + WAN `iperf3` verified on bare-metal Ubuntu `7.0.0-43-generic` |
 
 ## Target vs. Verified Architecture Matrix
 
-| Architecture | Support Tier | Verification Status (v0.2.1) |
+| Architecture | Support Tier | Verification Status (v0.2.2) |
 |---|---|---|
-| `x86_64` | Required | **Verified (CI)** — compilation, Sparse, DKMS, KUnit, VM integration, debug kernels |
-| `arm64` | Required | **Intended (unverified on Linux)** — host unit tests ran on macOS ARM64; Linux kernel cross/native build pending |
+| `x86_64` | Required | **CI verified** — compilation, Sparse, DKMS, KUnit, VM integration, KASAN/KCSAN debug kernels |
+| `arm64` | Required | **CI cross-compile target** (`aarch64-linux-gnu-gcc` on Linux `6.12.123`, standard + `ACTIVE_TX=1` + export audit); runtime ARM64 VM test pending |
 | `arm` (32-bit) | Optional | **Intended (unverified)** — uses `u64_stats_sync` seqcount for tear-free 64-bit stats |
 | `riscv` | Optional | **Intended (unverified)** — no arch-specific code |
 

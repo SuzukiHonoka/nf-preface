@@ -9,13 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    name: Full CI Gate
+    uses: ./.github/workflows/ci.yml
+
   publish:
     name: Build reproducible source archive and publish release
+    needs: [ci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -27,9 +32,6 @@ jobs:
           echo "Tag=${TAG_VER} Header=${HDR_VER} DKMS=${DKMS_VER}"
           test "${TAG_VER}" = "${HDR_VER}"
           test "${TAG_VER}" = "${DKMS_VER}"
-
-      - name: Run host unit tests
-        run: make test-unit
 
       - name: Create source release tarball and SHA-256 checksums
         run: |

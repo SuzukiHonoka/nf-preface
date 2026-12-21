@@ -20,6 +20,7 @@ fi
 
 MODULE_PATH="${MODULE_PATH:-./nf_preface.ko}"
 KUNIT_MODULE_PATH="${KUNIT_MODULE_PATH:-./tests/kunit/nf_preface_test.ko}"
+EXPECT_ACTIVE_TX="${EXPECT_ACTIVE_TX:-0}"
 
 if [[ ! -f "$MODULE_PATH" ]]; then
 	echo "ERROR: Module not found at $MODULE_PATH (run 'make' first)." >&2
@@ -31,6 +32,7 @@ NS_SERVER="nfp_server"
 NFT_TABLE="nfp_test_fw"
 NFT_NAT_TABLE="nfp_test_nat"
 SERVER_PID=""
+FW_SERVER_PID=""
 DMESG_START_LINE="$(dmesg | wc -l)"
 
 log() { printf '[nf-preface-test] %s\n' "$*"; }
@@ -40,6 +42,9 @@ cleanup() {
 	set +e
 	if [[ -n "$SERVER_PID" ]]; then
 		kill "$SERVER_PID" 2>/dev/null || true
+	fi
+	if [[ -n "$FW_SERVER_PID" ]]; then
+		kill "$FW_SERVER_PID" 2>/dev/null || true
 	fi
 	nft delete table inet "$NFT_TABLE" 2>/dev/null || true
 	nft delete table ip "$NFT_NAT_TABLE" 2>/dev/null || true
@@ -61,6 +66,10 @@ assert_rejected() {
 	log "PASS (rejected as expected): $desc"
 }
 
+stat_val() {
+	awk -v k="${1}:" '$1 == k {print $2}' /proc/nf_preface/stats
+}
+
 check_dmesg_clean() {
 	local new_logs
 	new_logs="$(dmesg | tail -n +"$((DMESG_START_LINE + 1))")"
@@ -76,7 +85,7 @@ hard_fail_re = re.compile(
 )
 kcsan_re = re.compile(r'BUG:\s*KCSAN:', re.IGNORECASE)
 net_scope_re = re.compile(
-    r'nf_preface|nf_hook|nf_conntrack|netfilter|sk_buff|skb_|ip_output|ip6_output|tcp_|dst_|u64_stats',
+    r'nf_preface|nf_hook|nf_conntrack|netfilter|sk_buff|skb_|ip_output|ip6_output|tcp_|dst_|u64_stats|hrtimer',
     re.IGNORECASE,
 )
 
@@ -251,36 +260,132 @@ test_parameter_validation() {
 	assert_rejected "ttl > 255" insmod "$MODULE_PATH" ttl=256
 	assert_rejected "repeat = 0" insmod "$MODULE_PATH" repeat=0
 	assert_rejected "repeat = 5" insmod "$MODULE_PATH" repeat=5
+	assert_rejected "synack_delay_us > 10000" insmod "$MODULE_PATH" synack_delay_us=10001
 	assert_rejected "ct_mark_bit = 32" insmod "$MODULE_PATH" ct_mark_bit=32
 	assert_rejected "oif = lo" insmod "$MODULE_PATH" oif=lo
-	assert_rejected "active observe_only=0 in default build" insmod "$MODULE_PATH" observe_only=0
-	assert_rejected "active inbound_synack" insmod "$MODULE_PATH" observe_only=0 inbound_synack=1
+	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
+		assert_rejected "active observe_only=0 in standard build" insmod "$MODULE_PATH" observe_only=0
+		assert_rejected "active inbound_synack in standard build" insmod "$MODULE_PATH" observe_only=0 inbound_synack=1
+	fi
 
 	log "Loading module with conservative defaults"
 	insmod "$MODULE_PATH"
-	grep -q '^enabled:.*0$' /proc/nf_preface/stats || fail "enabled should default to 0"
-	grep -q '^observe_only:.*1$' /proc/nf_preface/stats || fail "observe_only should default to 1"
-	grep -q '^active_tx_compiled:.*0$' /proc/nf_preface/stats || fail "active_tx_compiled should be 0 in default build"
-	grep -q '^inbound_synack:.*0$' /proc/nf_preface/stats || fail "inbound_synack should default to 0"
+	[[ "$(stat_val enabled)" == "0" ]] || fail "enabled should default to 0"
+	[[ "$(stat_val observe_only)" == "1" ]] || fail "observe_only should default to 1"
+	[[ "$(stat_val active_tx_compiled)" == "$EXPECT_ACTIVE_TX" ]] || \
+		fail "active_tx_compiled expected=${EXPECT_ACTIVE_TX} got=$(stat_val active_tx_compiled)"
+	[[ "$(stat_val inbound_synack)" == "0" ]] || fail "inbound_synack should default to 0"
 
 	log "Testing runtime parameter rejection"
 	assert_rejected "runtime ttl=999" bash -c 'echo 999 > /sys/module/nf_preface/parameters/ttl'
 	assert_rejected "runtime repeat=0" bash -c 'echo 0 > /sys/module/nf_preface/parameters/repeat'
 	assert_rejected "runtime repeat=9" bash -c 'echo 9 > /sys/module/nf_preface/parameters/repeat'
-	assert_rejected "runtime observe_only=0 in default build" \
-		bash -c 'echo 0 > /sys/module/nf_preface/parameters/observe_only'
-
-	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
-	assert_rejected "runtime observe_only=0 while inbound_synack=1" \
-		bash -c 'echo 0 > /sys/module/nf_preface/parameters/observe_only'
-	echo 0 > /sys/module/nf_preface/parameters/inbound_synack
+	assert_rejected "runtime synack_delay_us=20000" bash -c 'echo 20000 > /sys/module/nf_preface/parameters/synack_delay_us'
+	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
+		assert_rejected "runtime observe_only=0 in standard build" \
+			bash -c 'echo 0 > /sys/module/nf_preface/parameters/observe_only'
+	fi
 
 	log "Testing /proc/nf_preface/payload permissions and validation"
 	[[ "$(stat -c '%a' /proc/nf_preface/payload)" == "600" ]] || fail "payload proc file must be 0600"
 	assert_rejected "oversized payload (1401B single write)" \
 		python3 -c 'import os; fd = os.open("/proc/nf_preface/payload", os.O_WRONLY); os.write(fd, b"A" * 1401); os.close(fd)'
 	printf 'SSH-2.0-TestBanner\r\n' > /proc/nf_preface/payload
-	grep -q '^payload_bytes:.*20$' /proc/nf_preface/stats || fail "payload_bytes mismatch after update"
+	[[ "$(stat_val payload_bytes)" == "20" ]] || fail "payload_bytes mismatch after update"
+}
+
+test_firewall_enforcement_real_listener() {
+	if ! command -v nft >/dev/null 2>&1; then
+		log "SKIP: nft binary not installed"
+		return 0
+	fi
+
+	local ready_file
+	ready_file="$(mktemp -u)"
+
+	# Start a REAL listening TCP server on 10.200.2.2:19099 so connect() cannot
+	# false-pass with ConnectionRefusedError when testing firewall drop rules.
+	ip netns exec "$NS_SERVER" python3 - "$ready_file" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.200.2.2", 19099))
+s.listen(8)
+with open(sys.argv[1], "w") as f:
+    f.write("ready\n")
+for _ in range(4):
+    try:
+        conn, _ = s.accept()
+        conn.sendall(b"OK")
+        conn.close()
+    except Exception:
+        break
+s.close()
+PY
+	FW_SERVER_PID=$!
+	local tries=0
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		if [[ "$tries" -gt 150 ]]; then
+			rm -f "$ready_file"
+			fail "Firewall test listener did not become ready"
+		fi
+		sleep 0.1
+	done
+	rm -f "$ready_file"
+
+	# 1. Verify listener is genuinely reachable BEFORE drop rule
+	ip netns exec "$NS_CLIENT" python3 - <<'PY' || fail "Firewall test listener unreachable before rule"
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3.0)
+s.connect(("10.200.2.2", 19099))
+assert s.recv(4) == b"OK"
+s.close()
+PY
+	log "PASS: firewall test listener verified reachable before drop rule"
+
+	# 2. Install INT_MAX postrouting counter+drop rule and verify TIMEOUT + counter > 0
+	nft add table inet "$NFT_TABLE"
+	nft "add chain inet $NFT_TABLE post { type filter hook postrouting priority 2147483647; policy accept; }"
+	nft "add rule inet $NFT_TABLE post ip daddr 10.200.2.2 tcp dport 19099 counter drop"
+
+	ip netns exec "$NS_CLIENT" python3 - <<'PY' || fail "Firewall INT_MAX drop rule did not trigger TimeoutError"
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.2)
+try:
+    s.connect(("10.200.2.2", 19099))
+    sys.stderr.write("ERROR: connection succeeded despite INT_MAX drop rule\n")
+    sys.exit(1)
+except socket.timeout:
+    sys.exit(0)
+except Exception as e:
+    sys.stderr.write(f"ERROR: expected TimeoutError, got {type(e).__name__}: {e}\n")
+    sys.exit(1)
+finally:
+    s.close()
+PY
+
+	local drop_pkts
+	drop_pkts="$(nft list chain inet "$NFT_TABLE" post | awk '/counter packets/ {for (i=1;i<=NF;i++) if ($i=="packets") print $(i+1)}')"
+	[[ "${drop_pkts:-0}" -gt 0 ]] || fail "Expected nft INT_MAX drop rule counter packets > 0, got ${drop_pkts:-0}"
+	log "PASS: firewall INT_MAX postrouting drop enforced (TimeoutError + counter packets=${drop_pkts})"
+
+	# 3. Remove rule and verify reachability is restored
+	nft delete table inet "$NFT_TABLE"
+	ip netns exec "$NS_CLIENT" python3 - <<'PY' || fail "Firewall test listener unreachable after deleting drop rule"
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3.0)
+s.connect(("10.200.2.2", 19099))
+assert s.recv(4) == b"OK"
+s.close()
+PY
+	kill "$FW_SERVER_PID" 2>/dev/null || true
+	wait "$FW_SERVER_PID" 2>/dev/null || true
+	FW_SERVER_PID=""
+	log "PASS: listener connectivity restored after removing drop rule"
 }
 
 test_networking_and_firewall() {
@@ -295,16 +400,16 @@ test_networking_and_firewall() {
 	verify_tcp_transfer 4 10.200.2.2 19003
 	verify_tcp_transfer 6 fd00:200:2::2 19005 || true
 	local obs_v4
-	obs_v4="$(awk '/^observed_v4_out_packets:/ {print $2}' /proc/nf_preface/stats)"
+	obs_v4="$(stat_val observed_v4_out_packets)"
 	[[ "${obs_v4:-0}" -gt 0 ]] || fail "Expected observed_v4_out_packets > 0 in passive mode"
 	log "PASS: passive observation counted ${obs_v4} IPv4 outbound data packets"
 
 	log "Testing skip_private=1 passthrough"
 	echo 1 > /sys/module/nf_preface/parameters/skip_private
 	local priv_before priv_after
-	priv_before="$(awk '/^skipped_private_packets:/ {print $2}' /proc/nf_preface/stats)"
+	priv_before="$(stat_val skipped_private_packets)"
 	verify_tcp_transfer 4 10.200.2.2 19004
-	priv_after="$(awk '/^skipped_private_packets:/ {print $2}' /proc/nf_preface/stats)"
+	priv_after="$(stat_val skipped_private_packets)"
 	[[ "$priv_after" -gt "$priv_before" ]] || fail "Expected skipped_private_packets to increase"
 	log "PASS: private traffic skipped (${priv_before} -> ${priv_after})"
 
@@ -319,28 +424,160 @@ test_networking_and_firewall() {
 		else
 			log "SKIP: nftables NAT unavailable in kernel config"
 		fi
-
-		nft add table inet "$NFT_TABLE"
-		nft "add chain inet $NFT_TABLE post { type filter hook postrouting priority 2147483647; policy accept; }"
-		nft "add rule inet $NFT_TABLE post ip daddr 10.200.2.2 tcp dport 19099 drop"
-
-		if ip netns exec "$NS_CLIENT" python3 -c '
-import socket, sys
-s = socket.socket()
-s.settimeout(1.0)
-try:
-    s.connect(("10.200.2.2", 19099))
-    sys.exit(0)
-except Exception:
-    sys.exit(1)
-'; then
-			fail "Firewall postrouting drop rule was bypassed!"
-		fi
-		nft delete table inet "$NFT_TABLE"
-		log "PASS: firewall postrouting policy enforced at INT_MAX priority"
-	else
-		log "SKIP: nft binary not installed"
 	fi
+
+	test_firewall_enforcement_real_listener
+}
+
+test_active_tx_if_compiled() {
+	if [[ "$(stat_val active_tx_compiled)" != "1" ]]; then
+		log "SKIP: active_tx_compiled=0 (standard build); active TX tests skipped"
+		return 0
+	fi
+
+	log "Testing EXPERIMENTAL ACTIVE_TX=1 outbound path (inbound_synack=0)"
+	echo 0 > /sys/module/nf_preface/parameters/skip_private
+	echo 1 > /sys/module/nf_preface/parameters/bad_csum
+	echo 2 > /sys/module/nf_preface/parameters/ttl
+	echo 0 > /sys/module/nf_preface/parameters/inbound_synack
+	echo 0 > /sys/module/nf_preface/parameters/observe_only
+	echo 1 > /sys/module/nf_preface/parameters/enabled
+
+	verify_tcp_transfer 4 10.200.2.2 19020
+	verify_tcp_transfer 6 fd00:200:2::2 19021
+
+	local v4_out v6_out sent_out aerr terr
+	v4_out="$(stat_val inject_v4_out_success)"
+	v6_out="$(stat_val inject_v6_out_success)"
+	sent_out="$(stat_val decoy_packets_sent)"
+	aerr="$(stat_val alloc_errors)"
+	terr="$(stat_val tx_errors)"
+
+	[[ "${v4_out:-0}" -gt 0 ]] || fail "Expected inject_v4_out_success > 0"
+	[[ "${v6_out:-0}" -gt 0 ]] || fail "Expected inject_v6_out_success > 0"
+	[[ "${sent_out:-0}" -ge 2 ]] || fail "Expected decoy_packets_sent >= 2, got ${sent_out:-0}"
+	[[ "${aerr:-0}" -eq 0 ]] || fail "Expected alloc_errors == 0, got ${aerr:-0}"
+	[[ "${terr:-0}" -eq 0 ]] || fail "Expected tx_errors == 0, got ${terr:-0}"
+	log "PASS: ACTIVE_TX=1 outbound verified (v4_out=${v4_out} v6_out=${v6_out} sent=${sent_out})"
+
+	log "Testing EXPERIMENTAL ACTIVE_TX=1 deferred inbound SYN+ACK path (synack_delay_us=1000)"
+	echo 1000 > /sys/module/nf_preface/parameters/synack_delay_us
+	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
+
+	verify_tcp_transfer 4 10.200.2.2 19022
+	verify_tcp_transfer 6 fd00:200:2::2 19023
+	# Allow deferred 1ms hrtimer callbacks to complete
+	sleep 0.1
+
+	local v4_in v6_in sent_in
+	v4_in="$(stat_val inject_v4_in_synack_success)"
+	v6_in="$(stat_val inject_v6_in_synack_success)"
+	sent_in="$(stat_val decoy_packets_sent)"
+	aerr="$(stat_val alloc_errors)"
+	terr="$(stat_val tx_errors)"
+
+	[[ "${v4_in:-0}" -gt 0 ]] || fail "Expected inject_v4_in_synack_success > 0"
+	[[ "${v6_in:-0}" -gt 0 ]] || fail "Expected inject_v6_in_synack_success > 0"
+	[[ "${sent_in:-0}" -ge $((sent_out + 2)) ]] || \
+		fail "Expected decoy_packets_sent >= $((sent_out + 2)), got ${sent_in:-0}"
+	[[ "${aerr:-0}" -eq 0 ]] || fail "Expected alloc_errors == 0, got ${aerr:-0}"
+	[[ "${terr:-0}" -eq 0 ]] || fail "Expected tx_errors == 0, got ${terr:-0}"
+	log "PASS: ACTIVE_TX=1 deferred inbound SYN+ACK verified (v4_in=${v4_in} v6_in=${v6_in} sent=${sent_in})"
+
+	log "Testing runtime disable immediately stops pending deferred SYN+ACK transmissions"
+	echo 10000 > /sys/module/nf_preface/parameters/synack_delay_us
+	local ready_file
+	ready_file="$(mktemp -u)"
+	ip netns exec "$NS_SERVER" python3 - "$ready_file" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.200.2.2", 19024))
+s.listen(32)
+with open(sys.argv[1], "w") as f:
+    f.write("ready\n")
+for _ in range(16):
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        break
+s.close()
+PY
+	FW_SERVER_PID=$!
+	local tries=0
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		if [[ "$tries" -gt 150 ]]; then
+			rm -f "$ready_file"
+			fail "Deferred disable test listener did not become ready"
+		fi
+		sleep 0.1
+	done
+	rm -f "$ready_file"
+
+	# Connect rapidly so SYN+ACK enqueues a 10ms deferred decoy, then IMMEDIATELY
+	# write enabled=0 before the 10ms hrtimer can fire, and verify both that at
+	# least one queued decoy was cancelled AND zero transmissions occur afterwards.
+	ip netns exec "$NS_CLIENT" python3 - <<'PY' || fail "Runtime disable deferred-TX check failed"
+import socket, time
+
+def read_stats():
+    out = {}
+    with open("/proc/nf_preface/stats", "r") as f:
+        for line in f:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                toks = v.strip().split()
+                if toks and toks[0].isdigit():
+                    out[k.strip()] = int(toks[0])
+    return out
+
+before = read_stats()
+socks = []
+for _ in range(4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(("10.200.2.2", 19024))
+    socks.append(s)
+
+# Disable immediately while the 10ms deferred decoys are still pending
+with open("/sys/module/nf_preface/parameters/enabled", "w") as f:
+    f.write("0\n")
+
+after_disable = read_stats()
+for s in socks:
+    s.close()
+
+time.sleep(0.08)
+later = read_stats()
+
+att_delta = after_disable["inject_v4_in_synack_attempts"] - before["inject_v4_in_synack_attempts"]
+suc_delta = after_disable["inject_v4_in_synack_success"] - before["inject_v4_in_synack_success"]
+assert att_delta >= 4, f"Expected >=4 deferred attempts, got {att_delta}"
+assert suc_delta < att_delta, (
+    f"Expected at least one queued decoy cancelled before firing "
+    f"(attempts_delta={att_delta}, success_delta={suc_delta})"
+)
+assert later["decoy_packets_sent"] == after_disable["decoy_packets_sent"], (
+    f"Deferred packet sent AFTER enabled=0! "
+    f"({after_disable['decoy_packets_sent']} -> {later['decoy_packets_sent']})"
+)
+assert later["inject_v4_in_synack_success"] == after_disable["inject_v4_in_synack_success"], (
+    f"Deferred inbound counter increased AFTER enabled=0! "
+    f"({after_disable['inject_v4_in_synack_success']} -> {later['inject_v4_in_synack_success']})"
+)
+print(f"cancelled={att_delta - suc_delta}/{att_delta} post_disable_delta=0")
+PY
+	kill "$FW_SERVER_PID" 2>/dev/null || true
+	wait "$FW_SERVER_PID" 2>/dev/null || true
+	FW_SERVER_PID=""
+	log "PASS: enabled=0 drained pending deferred queue with zero post-disable transmissions"
+
+	# Restore passive enabled state for remaining tests
+	echo 1 > /sys/module/nf_preface/parameters/observe_only
+	echo 1 > /sys/module/nf_preface/parameters/enabled
+	echo 1 > /sys/module/nf_preface/parameters/skip_private
 }
 
 test_concurrent_config_and_traffic() {
@@ -351,6 +588,10 @@ test_concurrent_config_and_traffic() {
 			echo 1 > /sys/module/nf_preface/parameters/skip_private
 			echo 1 > /sys/module/nf_preface/parameters/inbound_synack
 			echo 0 > /sys/module/nf_preface/parameters/inbound_synack
+			if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+				echo 0 > /sys/module/nf_preface/parameters/observe_only
+				echo 1 > /sys/module/nf_preface/parameters/observe_only
+			fi
 			echo 4 > /sys/module/nf_preface/parameters/ttl
 			echo 3 > /sys/module/nf_preface/parameters/ttl
 			printf 'SSH-2.0-ConcurrentTest\r\n' > /proc/nf_preface/payload
@@ -369,7 +610,11 @@ test_reload_stress() {
 	log "Testing repeated load/unload lifecycle (10 iterations)"
 	rmmod nf_preface
 	for _ in $(seq 1 10); do
-		insmod "$MODULE_PATH" enabled=1 observe_only=1
+		if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+			insmod "$MODULE_PATH" enabled=1 observe_only=0 inbound_synack=1 synack_delay_us=1000
+		else
+			insmod "$MODULE_PATH" enabled=1 observe_only=1
+		fi
 		cat /proc/nf_preface/stats >/dev/null
 		rmmod nf_preface
 	done
@@ -380,6 +625,7 @@ run_kunit_if_present
 setup_topology
 test_parameter_validation
 test_networking_and_firewall
+test_active_tx_if_compiled
 test_concurrent_config_and_traffic
 test_reload_stress
 check_kmemleak
