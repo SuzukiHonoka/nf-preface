@@ -2,6 +2,30 @@
 
 All notable changes to `nf-preface` are documented in this file.
 
+## [0.3.0] - 2026-12-21
+
+### TCP Fooling, Fake TLS Preset & STUN UDP Decoy (`ACTIVE_TX=1`)
+- **Non-TTL TCP fooling (`bad_seq`, `ts_paws`)**:
+  - Added runtime-writable `bad_seq` (`0644`, default `false`) to offset
+    synthetic TCP `seq` behind `RCV.NXT` (`-10000`) so RFC 793 endpoints
+    silently discard decoys even at normal TTL (`ttl=0`) with valid TCP
+    checksums.
+  - Added runtime-writable `ts_paws` (`0644`, default `false`) to inspect
+    original TCP options read-only via `skb_header_pointer()` and attach a
+    stale RFC 7323 Timestamp (`TSval - 600000`) for PAWS discard when peers
+    negotiate TCP timestamps.
+- **Fake TLS preset (`preset=ftls`)**:
+  - Added `"ftls"` load-time preset containing a valid TLS 1.3 `ClientHello`
+    with SNI `speedtest.net` (117 bytes).
+- **Opt-in STUN UDP decoy (`udp_stun`, `udp_ttl`, `udp_port`)**:
+  - Added opt-in `udp_stun` (`0644`, default `false`) for read-only UDP
+    observation (`observe_only=1`) and once-per-flow 20-byte RFC 5389 STUN
+    Binding Request decoy injection (`observe_only=0`, `ACTIVE_TX=1`) on
+    confirmed external IPv4/IPv6 UDP flows, with dedicated `udp_ttl` (`0..255`,
+    default `3`) and optional `udp_port` filter (`0..65535`, default `0`).
+  - Added `observed_v4/v6_udp_packets` and `inject_v4/v6_udp_attempts/success`
+    per-CPU counters in `/proc/nf_preface/stats`.
+
 ## [0.2.2] - 2026-12-21
 
 ### Hardening & Verification Fixes

@@ -180,10 +180,23 @@ static void test_parameter_validation(void)
 	/* Presets */
 	EXPECT_TRUE(nf_preface_preset_valid("ssh"));
 	EXPECT_TRUE(nf_preface_preset_valid("h2c"));
+	EXPECT_TRUE(nf_preface_preset_valid("ftls"));
 	EXPECT_FALSE(nf_preface_preset_valid(""));
 	EXPECT_FALSE(nf_preface_preset_valid("SSH"));
 	EXPECT_FALSE(nf_preface_preset_valid("http"));
 	EXPECT_FALSE(nf_preface_preset_valid(NULL));
+
+	/* udp_port */
+	EXPECT_TRUE(nf_preface_udp_port_valid(0));
+	EXPECT_TRUE(nf_preface_udp_port_valid(5201));
+	EXPECT_TRUE(nf_preface_udp_port_valid(65535));
+	EXPECT_FALSE(nf_preface_udp_port_valid(65536));
+	EXPECT_FALSE(nf_preface_udp_port_valid(UINT_MAX));
+
+	EXPECT_TRUE(nf_preface_udp_port_matches(0, 1234, 5678));
+	EXPECT_TRUE(nf_preface_udp_port_matches(5201, 5201, 44444));
+	EXPECT_TRUE(nf_preface_udp_port_matches(5201, 44444, 5201));
+	EXPECT_FALSE(nf_preface_udp_port_matches(5201, 51820, 44444));
 
 	/* synack_delay_us */
 	EXPECT_TRUE(nf_preface_synack_delay_valid(0));
@@ -241,6 +254,77 @@ static void test_tcp_validation(void)
 	EXPECT_FALSE(nf_preface_tcp_flags_is_synack(false, true, false, false));
 	EXPECT_FALSE(nf_preface_tcp_flags_is_synack(true, true, true, false));
 	EXPECT_FALSE(nf_preface_tcp_flags_is_synack(true, true, false, true));
+
+	/* Decoy TCP seq calculation & wraparound */
+	EXPECT_TRUE(nf_preface_decoy_tcp_seq(100000U, 0U, false) == 100000U);
+	EXPECT_TRUE(nf_preface_decoy_tcp_seq(100000U, 1U, false) == 100001U);
+	EXPECT_TRUE(nf_preface_decoy_tcp_seq(100000U, 0U, true) ==
+		    100000U - NF_PREFACE_BAD_SEQ_DELTA);
+	EXPECT_TRUE(nf_preface_decoy_tcp_seq(100000U, 1U, true) ==
+		    100001U - NF_PREFACE_BAD_SEQ_DELTA);
+	EXPECT_TRUE(nf_preface_decoy_tcp_seq(0U, 0U, true) ==
+		    (u32)(0U - NF_PREFACE_BAD_SEQ_DELTA));
+}
+
+static void test_tcp_ts_and_udp_validation(void)
+{
+	/* Standard NOP, NOP, TS(tsval=0x11223344, tsecr=0x55667788) */
+	static const u8 opts_ok[] = {
+		0x01, 0x01, 0x08, 0x0a,
+		0x11, 0x22, 0x33, 0x44,
+		0x55, 0x66, 0x77, 0x88,
+	};
+	/* MSS(4B), SACK-Perm(2B), TS(10B) */
+	static const u8 opts_after_mss[] = {
+		0x02, 0x04, 0x05, 0xb4,
+		0x04, 0x02,
+		0x08, 0x0a,
+		0xde, 0xad, 0xbe, 0xef,
+		0x01, 0x02, 0x03, 0x04,
+	};
+	/* Truncated TS option */
+	static const u8 opts_trunc[] = {
+		0x01, 0x01, 0x08, 0x0a, 0x11, 0x22,
+	};
+	/* Zero-length malformed option (must terminate without infinite loop) */
+	static const u8 opts_zero_len[] = {
+		0x02, 0x00, 0x08, 0x0a,
+		0x11, 0x22, 0x33, 0x44,
+		0x55, 0x66, 0x77, 0x88,
+	};
+	/* EOL before TS */
+	static const u8 opts_eol[] = {
+		0x00, 0x08, 0x0a, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+	};
+	u32 tsval = 0, tsecr = 0;
+
+	EXPECT_TRUE(nf_preface_tcp_parse_ts(opts_ok, sizeof(opts_ok), &tsval, &tsecr));
+	EXPECT_TRUE(tsval == 0x11223344U);
+	EXPECT_TRUE(tsecr == 0x55667788U);
+
+	EXPECT_TRUE(nf_preface_tcp_parse_ts(opts_after_mss, sizeof(opts_after_mss),
+					    &tsval, &tsecr));
+	EXPECT_TRUE(tsval == 0xdeadbeefU);
+	EXPECT_TRUE(tsecr == 0x01020304U);
+
+	EXPECT_FALSE(nf_preface_tcp_parse_ts(opts_trunc, sizeof(opts_trunc),
+					     &tsval, &tsecr));
+	EXPECT_FALSE(nf_preface_tcp_parse_ts(opts_zero_len, sizeof(opts_zero_len),
+					     &tsval, &tsecr));
+	EXPECT_FALSE(nf_preface_tcp_parse_ts(opts_eol, sizeof(opts_eol),
+					     &tsval, &tsecr));
+	EXPECT_FALSE(nf_preface_tcp_parse_ts(NULL, 12, &tsval, &tsecr));
+	EXPECT_FALSE(nf_preface_tcp_parse_ts(opts_ok, 0, &tsval, &tsecr));
+
+	/* UDP header validation */
+	EXPECT_TRUE(nf_preface_udp_hdr_valid(28, 20, 8));
+	EXPECT_TRUE(nf_preface_udp_hdr_valid(48, 20, 28));
+	EXPECT_TRUE(nf_preface_udp_hdr_valid(68, 40, 28));
+	EXPECT_FALSE(nf_preface_udp_hdr_valid(27, 20, 8));
+	EXPECT_FALSE(nf_preface_udp_hdr_valid(40, 20, 7));
+	EXPECT_FALSE(nf_preface_udp_hdr_valid(40, 20, 21));
+	EXPECT_FALSE(nf_preface_udp_hdr_valid(40, 41, 8));
+	EXPECT_FALSE(nf_preface_udp_hdr_valid(100, UINT_MAX, 8));
 }
 
 int main(void)
@@ -249,6 +333,7 @@ int main(void)
 	test_ipv6_boundaries();
 	test_parameter_validation();
 	test_tcp_validation();
+	test_tcp_ts_and_udp_validation();
 
 	printf("nf_preface host unit tests: %u assertions, %u failures\n",
 	       tests_run, tests_failed);

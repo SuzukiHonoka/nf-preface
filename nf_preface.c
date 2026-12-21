@@ -41,6 +41,7 @@
 #include <linux/skbuff.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <net/ip.h>
@@ -97,6 +98,19 @@ static const u8 preset_h2c[] = {
 	'\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n',
 	0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
 };
+/* Valid TLS 1.3 ClientHello record carrying whitelisted SNI "speedtest.net". */
+static const u8 preset_ftls[] = {
+	0x16, 0x03, 0x01, 0x00, 0x70, 0x01, 0x00, 0x00, 0x6c, 0x03, 0x03, 0x00,
+	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+	0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+	0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x1f, 0x1e, 0x1d, 0x1c,
+	0x1b, 0x1a, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10,
+	0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04,
+	0x03, 0x02, 0x01, 0x00, 0x00, 0x04, 0x13, 0x01, 0x13, 0x02, 0x01, 0x00,
+	0x00, 0x1f, 0x00, 0x00, 0x00, 0x12, 0x00, 0x10, 0x00, 0x00, 0x0d, 0x73,
+	0x70, 0x65, 0x65, 0x64, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x6e, 0x65, 0x74,
+	0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03,
+};
 
 /*
  * Concurrency & Synchronization Strategy:
@@ -138,6 +152,11 @@ static bool inbound_synack;
 static bool skip_private = true;
 static unsigned int ttl = 3;
 static bool bad_csum;
+static bool bad_seq;
+static bool ts_paws;
+static bool udp_stun;
+static unsigned int udp_ttl = 3;
+static unsigned int udp_port;
 static unsigned int repeat = 1;
 static unsigned int synack_delay_us = 1000;
 static unsigned int fwmark = 0x50520001;
@@ -339,6 +358,56 @@ static const struct kernel_param_ops nf_preface_ttl_ops = {
 	.get = param_get_uint_ro_safe,
 };
 
+static int param_set_udp_ttl(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (!nf_preface_ttl_valid(v)) {
+		pr_warn_ratelimited("invalid udp_ttl=%u (must be 0..%u)\n",
+				    v, NF_PREFACE_TTL_MAX);
+		return -EINVAL;
+	}
+
+	mutex_lock(&config_mutex);
+	WRITE_ONCE(udp_ttl, v);
+	mutex_unlock(&config_mutex);
+	return 0;
+}
+
+static const struct kernel_param_ops nf_preface_udp_ttl_ops = {
+	.set = param_set_udp_ttl,
+	.get = param_get_uint_ro_safe,
+};
+
+static int param_set_udp_port(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (!nf_preface_udp_port_valid(v)) {
+		pr_warn_ratelimited("invalid udp_port=%u (must be 0..%u)\n",
+				    v, NF_PREFACE_UDP_PORT_MAX);
+		return -EINVAL;
+	}
+
+	mutex_lock(&config_mutex);
+	WRITE_ONCE(udp_port, v);
+	mutex_unlock(&config_mutex);
+	return 0;
+}
+
+static const struct kernel_param_ops nf_preface_udp_port_ops = {
+	.set = param_set_udp_port,
+	.get = param_get_uint_ro_safe,
+};
+
 static int param_set_repeat(const char *val, const struct kernel_param *kp)
 {
 	unsigned int v;
@@ -435,6 +504,21 @@ MODULE_PARM_DESC(ttl, "Synthetic packet IPv4 TTL / IPv6 Hop Limit (0 = inherit, 
 module_param_cb(bad_csum, &nf_preface_bool_ops, &bad_csum, 0644);
 MODULE_PARM_DESC(bad_csum, "Flip bits in synthetic packet TCP checksum (default: false)");
 
+module_param_cb(bad_seq, &nf_preface_bool_ops, &bad_seq, 0644);
+MODULE_PARM_DESC(bad_seq, "Offset synthetic TCP seq behind RCV.NXT for RFC 793 discard at peer (default: false)");
+
+module_param_cb(ts_paws, &nf_preface_bool_ops, &ts_paws, 0644);
+MODULE_PARM_DESC(ts_paws, "Attach stale RFC 7323 TCP Timestamp option for PAWS discard when peer uses timestamps (default: false)");
+
+module_param_cb(udp_stun, &nf_preface_bool_ops, &udp_stun, 0644);
+MODULE_PARM_DESC(udp_stun, "Enable UDP flow observation or once-per-flow RFC 5389 STUN Binding Request decoy (default: false)");
+
+module_param_cb(udp_ttl, &nf_preface_udp_ttl_ops, &udp_ttl, 0644);
+MODULE_PARM_DESC(udp_ttl, "Synthetic UDP STUN packet IPv4 TTL / IPv6 Hop Limit (0 = inherit, 1..255; default: 3)");
+
+module_param_cb(udp_port, &nf_preface_udp_port_ops, &udp_port, 0644);
+MODULE_PARM_DESC(udp_port, "Optional UDP port filter for udp_stun (0 = all UDP ports, 1..65535 = match sport or dport; default: 0)");
+
 module_param_cb(repeat, &nf_preface_repeat_ops, &repeat, 0644);
 MODULE_PARM_DESC(repeat, "Synthetic packet copies per flow in active mode (1..4, default: 1)");
 
@@ -442,7 +526,7 @@ module_param_string(oif, oif, sizeof(oif), 0444);
 MODULE_PARM_DESC(oif, "Optional egress interface allowlist at load time; empty = all non-loopback interfaces");
 
 module_param_string(preset, preset, sizeof(preset), 0444);
-MODULE_PARM_DESC(preset, "Initial payload preset at load time: \"ssh\" or \"h2c\" (default: \"ssh\")");
+MODULE_PARM_DESC(preset, "Initial payload preset at load time: \"ssh\", \"h2c\", or \"ftls\" (default: \"ssh\")");
 
 module_param(ct_mark_bit, uint, 0444);
 MODULE_PARM_DESC(ct_mark_bit, "Bit index (0..31) in ct->mark reserved in active mode (default: 30 -> 0x40000000)");
@@ -469,16 +553,22 @@ static struct nf_preface_payload __rcu *active_payload;
 struct nf_preface_stats {
 	u64_stats_t observed_v4_out_packets;
 	u64_stats_t observed_v4_in_synack_packets;
+	u64_stats_t observed_v4_udp_packets;
 	u64_stats_t observed_v6_out_packets;
 	u64_stats_t observed_v6_in_synack_packets;
+	u64_stats_t observed_v6_udp_packets;
 	u64_stats_t inject_v4_out_attempts;
 	u64_stats_t inject_v4_out_success;
 	u64_stats_t inject_v4_in_synack_attempts;
 	u64_stats_t inject_v4_in_synack_success;
+	u64_stats_t inject_v4_udp_attempts;
+	u64_stats_t inject_v4_udp_success;
 	u64_stats_t inject_v6_out_attempts;
 	u64_stats_t inject_v6_out_success;
 	u64_stats_t inject_v6_in_synack_attempts;
 	u64_stats_t inject_v6_in_synack_success;
+	u64_stats_t inject_v6_udp_attempts;
+	u64_stats_t inject_v6_udp_success;
 	u64_stats_t decoy_packets_sent;
 	u64_stats_t deferred_queue_drops;
 	u64_stats_t skipped_done_packets;
@@ -493,16 +583,22 @@ struct nf_preface_stats {
 struct nf_preface_stats_snapshot {
 	u64 observed_v4_out_packets;
 	u64 observed_v4_in_synack_packets;
+	u64 observed_v4_udp_packets;
 	u64 observed_v6_out_packets;
 	u64 observed_v6_in_synack_packets;
+	u64 observed_v6_udp_packets;
 	u64 inject_v4_out_attempts;
 	u64 inject_v4_out_success;
 	u64 inject_v4_in_synack_attempts;
 	u64 inject_v4_in_synack_success;
+	u64 inject_v4_udp_attempts;
+	u64 inject_v4_udp_success;
 	u64 inject_v6_out_attempts;
 	u64 inject_v6_out_success;
 	u64 inject_v6_in_synack_attempts;
 	u64 inject_v6_in_synack_success;
+	u64 inject_v6_udp_attempts;
+	u64 inject_v6_udp_success;
 	u64 decoy_packets_sent;
 	u64 deferred_queue_drops;
 	u64 skipped_done_packets;
@@ -575,12 +671,13 @@ static bool claim_ct_flow(struct nf_conn *ct)
 
 static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 				       unsigned int l3_len,
+				       unsigned int l4_len,
 				       unsigned int payload_len,
 				       int *errp)
 {
 	struct dst_entry *odst, *dst;
 	struct sk_buff *skb;
-	unsigned int total_len = l3_len + sizeof(struct tcphdr) + payload_len;
+	unsigned int total_len = l3_len + l4_len + payload_len;
 	unsigned int hh_len, tail_len;
 
 	odst = skb_dst(oskb);
@@ -637,22 +734,80 @@ static struct sk_buff *alloc_decoy_skb(const struct sk_buff *oskb,
 	return skb;
 }
 
-static void init_decoy_tcp(struct tcphdr *th, const struct tcphdr *oth,
-			   u32 seq_offset, const u8 *pl, unsigned int pl_len)
+static bool extract_tcp_ts(const struct sk_buff *oskb, unsigned int l4_off,
+			   unsigned int tcp_doff, u32 *tsval, u32 *tsecr)
 {
+	u8 opt_buf[40];
+	const u8 *opts;
+	unsigned int opts_len;
+
+	if (tcp_doff <= NF_PREFACE_TCP_MIN_DOFF ||
+	    tcp_doff > NF_PREFACE_TCP_MAX_DOFF)
+		return false;
+
+	opts_len = (tcp_doff - NF_PREFACE_TCP_MIN_DOFF) * 4U;
+	if (opts_len > sizeof(opt_buf))
+		return false;
+
+	opts = skb_header_pointer(oskb, l4_off + sizeof(struct tcphdr),
+				  opts_len, opt_buf);
+	if (!opts)
+		return false;
+
+	return nf_preface_tcp_parse_ts(opts, opts_len, tsval, tsecr);
+}
+
+static void init_decoy_tcp(struct tcphdr *th, const struct tcphdr *oth,
+			   u32 seq_offset, bool use_bad_seq,
+			   bool use_ts_paws, u32 tsval, u32 tsecr,
+			   const u8 *pl, unsigned int pl_len)
+{
+	unsigned int tcp_hdr_len = sizeof(*th) +
+				   (use_ts_paws ? NF_PREFACE_TCP_TS_OPT_LEN : 0U);
+	u32 decoy_seq;
+
 	memset(th, 0, sizeof(*th));
 	th->source = oth->source;
 	th->dest = oth->dest;
-	th->seq = seq_offset ? htonl(ntohl(oth->seq) + seq_offset) : oth->seq;
+	decoy_seq = nf_preface_decoy_tcp_seq(ntohl(oth->seq), seq_offset,
+					     use_bad_seq);
+	th->seq = htonl(decoy_seq);
 	th->ack_seq = oth->ack_seq;
-	th->doff = sizeof(*th) / 4;
+	th->doff = tcp_hdr_len / 4U;
 	th->psh = 1;
 	th->ack = 1;
 	th->window = oth->window ? oth->window : htons(0x0080);
 	th->check = 0;
 	th->urg_ptr = 0;
 
-	memcpy((u8 *)th + sizeof(*th), pl, pl_len);
+	if (use_ts_paws) {
+		u8 *opt = (u8 *)th + sizeof(*th);
+		__be32 stale_tsval = htonl(tsval - NF_PREFACE_PAWS_TS_DELTA);
+		__be32 echo_tsecr = htonl(tsecr);
+
+		opt[0] = 0x01; /* NOP */
+		opt[1] = 0x01; /* NOP */
+		opt[2] = 0x08; /* TCPOPT_TIMESTAMP */
+		opt[3] = 0x0a; /* TCPOLEN_TIMESTAMP */
+		memcpy(opt + 4, &stale_tsval, sizeof(stale_tsval));
+		memcpy(opt + 8, &echo_tsecr, sizeof(echo_tsecr));
+	}
+
+	memcpy((u8 *)th + tcp_hdr_len, pl, pl_len);
+}
+
+static void init_stun_payload(u8 *dst)
+{
+	/* RFC 5389 STUN Binding Request (20 bytes, 0-length body). */
+	dst[0] = 0x00;
+	dst[1] = 0x01;
+	dst[2] = 0x00;
+	dst[3] = 0x00;
+	dst[4] = 0x21;
+	dst[5] = 0x12;
+	dst[6] = 0xa4;
+	dst[7] = 0x42;
+	get_random_bytes(dst + 8, 12);
 }
 
 static __sum16 corrupt_tcp_csum(__sum16 csum)
@@ -823,16 +978,23 @@ static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
 static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 				    const struct iphdr *oiph,
 				    const struct tcphdr *oth,
+				    unsigned int l4_off,
 				    u32 seq_offset,
 				    int *errp)
 {
 	const struct nf_preface_payload *pl;
-	unsigned int pl_len, tcp_len, cfg_ttl;
+	unsigned int pl_len, tcp_hdr_len, tcp_len, cfg_ttl;
+	bool use_ts = false;
+	u32 tsval = 0, tsecr = 0;
 	struct sk_buff *skb;
 	struct iphdr *iph;
 	struct tcphdr *th;
 
 	*errp = 0;
+
+	if (READ_ONCE(ts_paws))
+		use_ts = extract_tcp_ts(oskb, l4_off, oth->doff, &tsval, &tsecr);
+	tcp_hdr_len = sizeof(*th) + (use_ts ? NF_PREFACE_TCP_TS_OPT_LEN : 0U);
 
 	rcu_read_lock();
 	pl = rcu_dereference(active_payload);
@@ -843,7 +1005,7 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 	}
 	pl_len = pl->len;
 
-	skb = alloc_decoy_skb(oskb, sizeof(*iph), pl_len, errp);
+	skb = alloc_decoy_skb(oskb, sizeof(*iph), tcp_hdr_len, pl_len, errp);
 	if (unlikely(!skb)) {
 		rcu_read_unlock();
 		return NULL;
@@ -852,7 +1014,7 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 	skb->protocol = htons(ETH_P_IP);
 	memset(IPCB(skb), 0, sizeof(*IPCB(skb)));
 
-	tcp_len = sizeof(*th) + pl_len;
+	tcp_len = tcp_hdr_len + pl_len;
 	cfg_ttl = READ_ONCE(ttl);
 
 	iph = ip_hdr(skb);
@@ -871,7 +1033,8 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 	iph->check = ip_fast_csum((unsigned char *)iph, iph->ihl);
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, seq_offset, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_offset, READ_ONCE(bad_seq),
+		       use_ts, tsval, tsecr, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = tcp_v4_check(tcp_len, iph->saddr, iph->daddr,
@@ -882,20 +1045,82 @@ static struct sk_buff *build_decoy4(const struct sk_buff *oskb,
 	return skb;
 }
 
+static struct sk_buff *build_udp_stun4(const struct sk_buff *oskb,
+				       const struct iphdr *oiph,
+				       const struct udphdr *ouh,
+				       int *errp)
+{
+	unsigned int udp_len = sizeof(struct udphdr) + NF_PREFACE_STUN_LEN;
+	unsigned int cfg_ttl;
+	struct sk_buff *skb;
+	struct iphdr *iph;
+	struct udphdr *uh;
+
+	*errp = 0;
+
+	skb = alloc_decoy_skb(oskb, sizeof(*iph), sizeof(*uh),
+			      NF_PREFACE_STUN_LEN, errp);
+	if (unlikely(!skb))
+		return NULL;
+
+	skb->protocol = htons(ETH_P_IP);
+	memset(IPCB(skb), 0, sizeof(*IPCB(skb)));
+
+	cfg_ttl = READ_ONCE(udp_ttl);
+
+	iph = ip_hdr(skb);
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tos = 0;
+	iph->tot_len = htons(sizeof(*iph) + udp_len);
+	iph->id = htons(get_random_u16());
+	iph->frag_off = htons(IP_DF);
+	iph->ttl = (cfg_ttl > 0 && cfg_ttl <= NF_PREFACE_TTL_MAX) ?
+		   (u8)cfg_ttl : oiph->ttl;
+	iph->protocol = IPPROTO_UDP;
+	iph->check = 0;
+	iph->saddr = oiph->saddr;
+	iph->daddr = oiph->daddr;
+	iph->check = ip_fast_csum((unsigned char *)iph, iph->ihl);
+
+	uh = udp_hdr(skb);
+	uh->source = ouh->source;
+	uh->dest = ouh->dest;
+	uh->len = htons(udp_len);
+	uh->check = 0;
+
+	init_stun_payload((u8 *)uh + sizeof(*uh));
+
+	uh->check = csum_tcpudp_magic(iph->saddr, iph->daddr, udp_len,
+				      IPPROTO_UDP,
+				      csum_partial(uh, udp_len, 0));
+	if (uh->check == 0)
+		uh->check = CSUM_MANGLED_0;
+
+	return skb;
+}
+
 #if IS_ENABLED(CONFIG_IPV6)
 static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 				    const struct ipv6hdr *oip6h,
 				    const struct tcphdr *oth,
+				    unsigned int l4_off,
 				    u32 seq_offset,
 				    int *errp)
 {
 	const struct nf_preface_payload *pl;
-	unsigned int pl_len, tcp_len, cfg_ttl;
+	unsigned int pl_len, tcp_hdr_len, tcp_len, cfg_ttl;
+	bool use_ts = false;
+	u32 tsval = 0, tsecr = 0;
 	struct sk_buff *skb;
 	struct ipv6hdr *ip6h;
 	struct tcphdr *th;
 
 	*errp = 0;
+
+	if (READ_ONCE(ts_paws))
+		use_ts = extract_tcp_ts(oskb, l4_off, oth->doff, &tsval, &tsecr);
+	tcp_hdr_len = sizeof(*th) + (use_ts ? NF_PREFACE_TCP_TS_OPT_LEN : 0U);
 
 	rcu_read_lock();
 	pl = rcu_dereference(active_payload);
@@ -906,7 +1131,7 @@ static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 	}
 	pl_len = pl->len;
 
-	skb = alloc_decoy_skb(oskb, sizeof(*ip6h), pl_len, errp);
+	skb = alloc_decoy_skb(oskb, sizeof(*ip6h), tcp_hdr_len, pl_len, errp);
 	if (unlikely(!skb)) {
 		rcu_read_unlock();
 		return NULL;
@@ -915,7 +1140,7 @@ static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 	skb->protocol = htons(ETH_P_IPV6);
 	memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
 
-	tcp_len = sizeof(*th) + pl_len;
+	tcp_len = tcp_hdr_len + pl_len;
 	cfg_ttl = READ_ONCE(ttl);
 
 	ip6h = ipv6_hdr(skb);
@@ -926,13 +1151,61 @@ static struct sk_buff *build_decoy6(const struct sk_buff *oskb,
 			  (u8)cfg_ttl : oip6h->hop_limit;
 
 	th = tcp_hdr(skb);
-	init_decoy_tcp(th, oth, seq_offset, pl->data, pl_len);
+	init_decoy_tcp(th, oth, seq_offset, READ_ONCE(bad_seq),
+		       use_ts, tsval, tsecr, pl->data, pl_len);
 	rcu_read_unlock();
 
 	th->check = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, tcp_len,
 				    IPPROTO_TCP, csum_partial(th, tcp_len, 0));
 	if (READ_ONCE(bad_csum))
 		th->check = corrupt_tcp_csum(th->check);
+
+	return skb;
+}
+
+static struct sk_buff *build_udp_stun6(const struct sk_buff *oskb,
+				       const struct ipv6hdr *oip6h,
+				       const struct udphdr *ouh,
+				       int *errp)
+{
+	unsigned int udp_len = sizeof(struct udphdr) + NF_PREFACE_STUN_LEN;
+	unsigned int cfg_ttl;
+	struct sk_buff *skb;
+	struct ipv6hdr *ip6h;
+	struct udphdr *uh;
+
+	*errp = 0;
+
+	skb = alloc_decoy_skb(oskb, sizeof(*ip6h), sizeof(*uh),
+			      NF_PREFACE_STUN_LEN, errp);
+	if (unlikely(!skb))
+		return NULL;
+
+	skb->protocol = htons(ETH_P_IPV6);
+	memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
+
+	cfg_ttl = READ_ONCE(udp_ttl);
+
+	ip6h = ipv6_hdr(skb);
+	*ip6h = *oip6h;
+	ip6h->payload_len = htons(udp_len);
+	ip6h->nexthdr = IPPROTO_UDP;
+	ip6h->hop_limit = (cfg_ttl > 0 && cfg_ttl <= NF_PREFACE_TTL_MAX) ?
+			  (u8)cfg_ttl : oip6h->hop_limit;
+
+	uh = udp_hdr(skb);
+	uh->source = ouh->source;
+	uh->dest = ouh->dest;
+	uh->len = htons(udp_len);
+	uh->check = 0;
+
+	init_stun_payload((u8 *)uh + sizeof(*uh));
+
+	uh->check = csum_ipv6_magic(&ip6h->saddr, &ip6h->daddr, udp_len,
+				    IPPROTO_UDP,
+				    csum_partial(uh, udp_len, 0));
+	if (uh->check == 0)
+		uh->check = CSUM_MANGLED_0;
 
 	return skb;
 }
@@ -948,6 +1221,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	struct nf_conn *ct;
 	struct iphdr _iph, *iph;
 	struct tcphdr _th, *th;
+	struct udphdr _uh, *uh;
 	int nh_off;
 	unsigned int l4_off;
 	bool observe, is_auto, is_synack, is_data;
@@ -1004,7 +1278,8 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
-	if (iph->protocol != IPPROTO_TCP)
+	if (iph->protocol != IPPROTO_TCP &&
+	    !(iph->protocol == IPPROTO_UDP && READ_ONCE(udp_stun)))
 		return NF_ACCEPT;
 
 	if (unlikely(ip_is_fragment(iph))) {
@@ -1020,6 +1295,59 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	}
 
 	l4_off = (unsigned int)nh_off + (unsigned int)iph->ihl * 4U;
+
+	if (iph->protocol == IPPROTO_UDP) {
+		uh = skb_header_pointer(skb, l4_off, sizeof(_uh), &_uh);
+		if (unlikely(!uh || !nf_preface_udp_hdr_valid(skb->len, l4_off,
+							      ntohs(uh->len)))) {
+			nf_preface_stat_inc(skipped_unsupported_packets);
+			return NF_ACCEPT;
+		}
+		if (!nf_preface_udp_port_matches(READ_ONCE(udp_port),
+						 ntohs(uh->source),
+						 ntohs(uh->dest)))
+			return NF_ACCEPT;
+
+		if (observe) {
+			nf_preface_stat_inc(observed_v4_udp_packets);
+			return NF_ACCEPT;
+		}
+
+#ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
+		if (ct) {
+			if (unlikely(!nf_ct_is_confirmed(ct))) {
+				nf_preface_stat_inc(skipped_unsupported_packets);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
+
+		nf_preface_stat_inc(inject_v4_udp_attempts);
+
+		decoy = build_udp_stun4(skb, iph, uh, &err);
+		if (!decoy) {
+			if (err == -EMSGSIZE || err == -EOPNOTSUPP)
+				nf_preface_stat_inc(skipped_unsupported_packets);
+			else if (err == -ENOMEM)
+				nf_preface_stat_inc(alloc_errors);
+			return NF_ACCEPT;
+		}
+
+		err = send_decoy_skb_net(state->net, decoy, &sent_pkts,
+					 &alloc_errs);
+		if (sent_pkts)
+			nf_preface_stat_add(decoy_packets_sent, sent_pkts);
+		if (alloc_errs)
+			nf_preface_stat_add(alloc_errors, alloc_errs);
+		if (err)
+			nf_preface_stat_inc(tx_errors);
+		else
+			nf_preface_stat_inc(inject_v4_udp_success);
+#endif
+		return NF_ACCEPT;
+	}
+
 	th = skb_header_pointer(skb, l4_off, sizeof(_th), &_th);
 	if (unlikely(!th || !nf_preface_tcp_hdr_valid(skb->len, l4_off, th->doff))) {
 		nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1053,7 +1381,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 
 			nf_preface_stat_inc(inject_v4_in_synack_attempts);
 
-			decoy = build_decoy4(skb, iph, th, 1U, &err);
+			decoy = build_decoy4(skb, iph, th, l4_off, 1U, &err);
 			if (!decoy) {
 				if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 					nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1109,7 +1437,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 
 	nf_preface_stat_inc(inject_v4_out_attempts);
 
-	decoy = build_decoy4(skb, iph, th, 0U, &err);
+	decoy = build_decoy4(skb, iph, th, l4_off, 0U, &err);
 	if (!decoy) {
 		if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 			nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1140,6 +1468,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	struct nf_conn *ct;
 	struct ipv6hdr _ip6h, *ip6h;
 	struct tcphdr _th, *th;
+	struct udphdr _uh, *uh;
 	int nh_off;
 	unsigned int l4_off;
 	bool observe, is_auto, is_synack, is_data;
@@ -1195,9 +1524,12 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
-	/* Only direct TCP without IPv6 extension headers is supported. */
-	if (ip6h->nexthdr != IPPROTO_TCP) {
-		if (ct && nf_ct_protonum(ct) == IPPROTO_TCP)
+	/* Only direct TCP (or UDP when udp_stun=1) without IPv6 extension headers is supported. */
+	if (ip6h->nexthdr != IPPROTO_TCP &&
+	    !(ip6h->nexthdr == IPPROTO_UDP && READ_ONCE(udp_stun))) {
+		if (ct && (nf_ct_protonum(ct) == IPPROTO_TCP ||
+			   (nf_ct_protonum(ct) == IPPROTO_UDP &&
+			    READ_ONCE(udp_stun))))
 			nf_preface_stat_inc(skipped_unsupported_packets);
 		return NF_ACCEPT;
 	}
@@ -1215,6 +1547,59 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	}
 
 	l4_off = (unsigned int)nh_off + sizeof(*ip6h);
+
+	if (ip6h->nexthdr == IPPROTO_UDP) {
+		uh = skb_header_pointer(skb, l4_off, sizeof(_uh), &_uh);
+		if (unlikely(!uh || !nf_preface_udp_hdr_valid(skb->len, l4_off,
+							      ntohs(uh->len)))) {
+			nf_preface_stat_inc(skipped_unsupported_packets);
+			return NF_ACCEPT;
+		}
+		if (!nf_preface_udp_port_matches(READ_ONCE(udp_port),
+						 ntohs(uh->source),
+						 ntohs(uh->dest)))
+			return NF_ACCEPT;
+
+		if (observe) {
+			nf_preface_stat_inc(observed_v6_udp_packets);
+			return NF_ACCEPT;
+		}
+
+#ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
+		if (ct) {
+			if (unlikely(!nf_ct_is_confirmed(ct))) {
+				nf_preface_stat_inc(skipped_unsupported_packets);
+				return NF_ACCEPT;
+			}
+			if (!claim_ct_flow(ct))
+				return NF_ACCEPT;
+		}
+
+		nf_preface_stat_inc(inject_v6_udp_attempts);
+
+		decoy = build_udp_stun6(skb, ip6h, uh, &err);
+		if (!decoy) {
+			if (err == -EMSGSIZE || err == -EOPNOTSUPP)
+				nf_preface_stat_inc(skipped_unsupported_packets);
+			else if (err == -ENOMEM)
+				nf_preface_stat_inc(alloc_errors);
+			return NF_ACCEPT;
+		}
+
+		err = send_decoy_skb_net(state->net, decoy, &sent_pkts,
+					 &alloc_errs);
+		if (sent_pkts)
+			nf_preface_stat_add(decoy_packets_sent, sent_pkts);
+		if (alloc_errs)
+			nf_preface_stat_add(alloc_errors, alloc_errs);
+		if (err)
+			nf_preface_stat_inc(tx_errors);
+		else
+			nf_preface_stat_inc(inject_v6_udp_success);
+#endif
+		return NF_ACCEPT;
+	}
+
 	th = skb_header_pointer(skb, l4_off, sizeof(_th), &_th);
 	if (unlikely(!th || !nf_preface_tcp_hdr_valid(skb->len, l4_off, th->doff))) {
 		nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1248,7 +1633,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 
 			nf_preface_stat_inc(inject_v6_in_synack_attempts);
 
-			decoy = build_decoy6(skb, ip6h, th, 1U, &err);
+			decoy = build_decoy6(skb, ip6h, th, l4_off, 1U, &err);
 			if (!decoy) {
 				if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 					nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1304,7 +1689,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 
 	nf_preface_stat_inc(inject_v6_out_attempts);
 
-	decoy = build_decoy6(skb, ip6h, th, 0U, &err);
+	decoy = build_decoy6(skb, ip6h, th, l4_off, 0U, &err);
 	if (!decoy) {
 		if (err == -EMSGSIZE || err == -EOPNOTSUPP)
 			nf_preface_stat_inc(skipped_unsupported_packets);
@@ -1395,10 +1780,14 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 				u64_stats_read(&s->observed_v4_out_packets);
 			snap.observed_v4_in_synack_packets =
 				u64_stats_read(&s->observed_v4_in_synack_packets);
+			snap.observed_v4_udp_packets =
+				u64_stats_read(&s->observed_v4_udp_packets);
 			snap.observed_v6_out_packets =
 				u64_stats_read(&s->observed_v6_out_packets);
 			snap.observed_v6_in_synack_packets =
 				u64_stats_read(&s->observed_v6_in_synack_packets);
+			snap.observed_v6_udp_packets =
+				u64_stats_read(&s->observed_v6_udp_packets);
 			snap.inject_v4_out_attempts =
 				u64_stats_read(&s->inject_v4_out_attempts);
 			snap.inject_v4_out_success =
@@ -1407,6 +1796,10 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 				u64_stats_read(&s->inject_v4_in_synack_attempts);
 			snap.inject_v4_in_synack_success =
 				u64_stats_read(&s->inject_v4_in_synack_success);
+			snap.inject_v4_udp_attempts =
+				u64_stats_read(&s->inject_v4_udp_attempts);
+			snap.inject_v4_udp_success =
+				u64_stats_read(&s->inject_v4_udp_success);
 			snap.inject_v6_out_attempts =
 				u64_stats_read(&s->inject_v6_out_attempts);
 			snap.inject_v6_out_success =
@@ -1415,6 +1808,10 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 				u64_stats_read(&s->inject_v6_in_synack_attempts);
 			snap.inject_v6_in_synack_success =
 				u64_stats_read(&s->inject_v6_in_synack_success);
+			snap.inject_v6_udp_attempts =
+				u64_stats_read(&s->inject_v6_udp_attempts);
+			snap.inject_v6_udp_success =
+				u64_stats_read(&s->inject_v6_udp_success);
 			snap.decoy_packets_sent =
 				u64_stats_read(&s->decoy_packets_sent);
 			snap.deferred_queue_drops =
@@ -1435,16 +1832,22 @@ static void collect_stats_snapshot(struct nf_preface_stats_snapshot *total)
 
 		total->observed_v4_out_packets += snap.observed_v4_out_packets;
 		total->observed_v4_in_synack_packets += snap.observed_v4_in_synack_packets;
+		total->observed_v4_udp_packets += snap.observed_v4_udp_packets;
 		total->observed_v6_out_packets += snap.observed_v6_out_packets;
 		total->observed_v6_in_synack_packets += snap.observed_v6_in_synack_packets;
+		total->observed_v6_udp_packets += snap.observed_v6_udp_packets;
 		total->inject_v4_out_attempts += snap.inject_v4_out_attempts;
 		total->inject_v4_out_success += snap.inject_v4_out_success;
 		total->inject_v4_in_synack_attempts += snap.inject_v4_in_synack_attempts;
 		total->inject_v4_in_synack_success += snap.inject_v4_in_synack_success;
+		total->inject_v4_udp_attempts += snap.inject_v4_udp_attempts;
+		total->inject_v4_udp_success += snap.inject_v4_udp_success;
 		total->inject_v6_out_attempts += snap.inject_v6_out_attempts;
 		total->inject_v6_out_success += snap.inject_v6_out_success;
 		total->inject_v6_in_synack_attempts += snap.inject_v6_in_synack_attempts;
 		total->inject_v6_in_synack_success += snap.inject_v6_in_synack_success;
+		total->inject_v6_udp_attempts += snap.inject_v6_udp_attempts;
+		total->inject_v6_udp_success += snap.inject_v6_udp_success;
 		total->decoy_packets_sent += snap.decoy_packets_sent;
 		total->deferred_queue_drops += snap.deferred_queue_drops;
 		total->skipped_done_packets += snap.skipped_done_packets;
@@ -1496,6 +1899,16 @@ static int stats_show(struct seq_file *m, void *v)
 		   READ_ONCE(ttl));
 	seq_printf(m, "bad_csum:                      %u\n",
 		   (unsigned int)READ_ONCE(bad_csum));
+	seq_printf(m, "bad_seq:                       %u\n",
+		   (unsigned int)READ_ONCE(bad_seq));
+	seq_printf(m, "ts_paws:                       %u\n",
+		   (unsigned int)READ_ONCE(ts_paws));
+	seq_printf(m, "udp_stun:                      %u\n",
+		   (unsigned int)READ_ONCE(udp_stun));
+	seq_printf(m, "udp_ttl:                       %u\n",
+		   READ_ONCE(udp_ttl));
+	seq_printf(m, "udp_port:                      %u\n",
+		   READ_ONCE(udp_port));
 	seq_printf(m, "repeat:                        %u\n",
 		   READ_ONCE(repeat));
 	seq_printf(m, "ct_mark_bit:                   %u\n",
@@ -1510,10 +1923,14 @@ static int stats_show(struct seq_file *m, void *v)
 		   total.observed_v4_out_packets);
 	seq_printf(m, "observed_v4_in_synack_packets: %llu\n",
 		   total.observed_v4_in_synack_packets);
+	seq_printf(m, "observed_v4_udp_packets:       %llu\n",
+		   total.observed_v4_udp_packets);
 	seq_printf(m, "observed_v6_out_packets:       %llu\n",
 		   total.observed_v6_out_packets);
 	seq_printf(m, "observed_v6_in_synack_packets: %llu\n",
 		   total.observed_v6_in_synack_packets);
+	seq_printf(m, "observed_v6_udp_packets:       %llu\n",
+		   total.observed_v6_udp_packets);
 	seq_printf(m, "inject_v4_out_attempts:        %llu\n",
 		   total.inject_v4_out_attempts);
 	seq_printf(m, "inject_v4_out_success:         %llu\n",
@@ -1522,6 +1939,10 @@ static int stats_show(struct seq_file *m, void *v)
 		   total.inject_v4_in_synack_attempts);
 	seq_printf(m, "inject_v4_in_synack_success:   %llu\n",
 		   total.inject_v4_in_synack_success);
+	seq_printf(m, "inject_v4_udp_attempts:        %llu\n",
+		   total.inject_v4_udp_attempts);
+	seq_printf(m, "inject_v4_udp_success:         %llu\n",
+		   total.inject_v4_udp_success);
 	seq_printf(m, "inject_v6_out_attempts:        %llu\n",
 		   total.inject_v6_out_attempts);
 	seq_printf(m, "inject_v6_out_success:         %llu\n",
@@ -1530,6 +1951,10 @@ static int stats_show(struct seq_file *m, void *v)
 		   total.inject_v6_in_synack_attempts);
 	seq_printf(m, "inject_v6_in_synack_success:   %llu\n",
 		   total.inject_v6_in_synack_success);
+	seq_printf(m, "inject_v6_udp_attempts:        %llu\n",
+		   total.inject_v6_udp_attempts);
+	seq_printf(m, "inject_v6_udp_success:         %llu\n",
+		   total.inject_v6_udp_success);
 	seq_printf(m, "decoy_packets_sent:            %llu\n",
 		   total.decoy_packets_sent);
 	seq_printf(m, "deferred_queue_drops:          %llu\n",
@@ -1692,7 +2117,7 @@ static int __init nf_preface_init(void)
 	}
 
 	if (!nf_preface_preset_valid(preset)) {
-		pr_err("unknown preset=\"%s\" (supported: \"ssh\", \"h2c\")\n",
+		pr_err("unknown preset=\"%s\" (supported: \"ssh\", \"h2c\", \"ftls\")\n",
 		       preset);
 		return -EINVAL;
 	}
@@ -1700,6 +2125,18 @@ static int __init nf_preface_init(void)
 	if (!nf_preface_ttl_valid(ttl)) {
 		pr_err("invalid ttl=%u (must be 0..%u)\n",
 		       ttl, NF_PREFACE_TTL_MAX);
+		return -EINVAL;
+	}
+
+	if (!nf_preface_ttl_valid(udp_ttl)) {
+		pr_err("invalid udp_ttl=%u (must be 0..%u)\n",
+		       udp_ttl, NF_PREFACE_TTL_MAX);
+		return -EINVAL;
+	}
+
+	if (!nf_preface_udp_port_valid(udp_port)) {
+		pr_err("invalid udp_port=%u (must be 0..%u)\n",
+		       udp_port, NF_PREFACE_UDP_PORT_MAX);
 		return -EINVAL;
 	}
 
@@ -1765,6 +2202,8 @@ static int __init nf_preface_init(void)
 
 	if (strcmp(preset, "h2c") == 0)
 		ret = set_payload_bytes(preset_h2c, sizeof(preset_h2c));
+	else if (strcmp(preset, "ftls") == 0)
+		ret = set_payload_bytes(preset_ftls, sizeof(preset_ftls));
 	else
 		ret = set_payload_bytes(preset_ssh, sizeof(preset_ssh) - 1);
 	if (ret)
@@ -1815,13 +2254,15 @@ static int __init nf_preface_init(void)
 	}
 #endif
 
-	pr_info("loaded v%s (enabled=%u observe_only=%u auto_mode=%u inbound_synack=%u synack_delay_us=%u skip_private=%u oif=%s ttl=%u bad_csum=%u repeat=%u preset=%s ct_mark=0x%08x ipv4=%u ipv6=%u)\n",
+	pr_info("loaded v%s (enabled=%u observe_only=%u auto_mode=%u inbound_synack=%u synack_delay_us=%u skip_private=%u oif=%s ttl=%u bad_csum=%u bad_seq=%u ts_paws=%u udp_stun=%u udp_ttl=%u udp_port=%u repeat=%u preset=%s ct_mark=0x%08x ipv4=%u ipv6=%u)\n",
 		NF_PREFACE_VERSION, (unsigned int)enabled,
 		(unsigned int)observe_only, (unsigned int)auto_mode,
 		(unsigned int)inbound_synack, synack_delay_us,
 		(unsigned int)skip_private,
 		oif[0] ? oif : "all-non-lo",
-		ttl, (unsigned int)bad_csum, repeat, preset, ct_done_mask,
+		ttl, (unsigned int)bad_csum, (unsigned int)bad_seq,
+		(unsigned int)ts_paws, (unsigned int)udp_stun,
+		udp_ttl, udp_port, repeat, preset, ct_done_mask,
 		(unsigned int)enable_ipv4, (unsigned int)enable_ipv6);
 	return 0;
 

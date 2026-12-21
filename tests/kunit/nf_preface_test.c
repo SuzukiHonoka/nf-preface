@@ -127,9 +127,19 @@ static void test_config_validation(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, nf_preface_preset_valid("ssh"));
 	KUNIT_EXPECT_TRUE(test, nf_preface_preset_valid("h2c"));
+	KUNIT_EXPECT_TRUE(test, nf_preface_preset_valid("ftls"));
 	KUNIT_EXPECT_FALSE(test, nf_preface_preset_valid(""));
 	KUNIT_EXPECT_FALSE(test, nf_preface_preset_valid("tls"));
 	KUNIT_EXPECT_FALSE(test, nf_preface_preset_valid(NULL));
+
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_valid(0));
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_valid(5201));
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_valid(65535));
+	KUNIT_EXPECT_FALSE(test, nf_preface_udp_port_valid(65536));
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_matches(0, 1000, 2000));
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_matches(5201, 5201, 40000));
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_port_matches(5201, 40000, 5201));
+	KUNIT_EXPECT_FALSE(test, nf_preface_udp_port_matches(5201, 51820, 40000));
 
 	KUNIT_EXPECT_TRUE(test, nf_preface_synack_delay_valid(0));
 	KUNIT_EXPECT_TRUE(test, nf_preface_synack_delay_valid(1000));
@@ -167,6 +177,36 @@ static void test_tcp_validation(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, nf_preface_tcp_flags_is_synack(true, true, false, false));
 	KUNIT_EXPECT_FALSE(test, nf_preface_tcp_flags_is_synack(true, false, false, false));
 	KUNIT_EXPECT_FALSE(test, nf_preface_tcp_flags_is_synack(true, true, false, true));
+
+	KUNIT_EXPECT_EQ(test, nf_preface_decoy_tcp_seq(100000U, 0U, true),
+			100000U - NF_PREFACE_BAD_SEQ_DELTA);
+	KUNIT_EXPECT_EQ(test, nf_preface_decoy_tcp_seq(100000U, 1U, true),
+			100001U - NF_PREFACE_BAD_SEQ_DELTA);
+}
+
+static void test_tcp_ts_and_udp(struct kunit *test)
+{
+	static const u8 opts_ok[] = {
+		0x01, 0x01, 0x08, 0x0a,
+		0x11, 0x22, 0x33, 0x44,
+		0x55, 0x66, 0x77, 0x88,
+	};
+	static const u8 opts_bad[] = {
+		0x02, 0x00, 0x08, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8,
+	};
+	u32 tsval = 0, tsecr = 0;
+
+	KUNIT_EXPECT_TRUE(test, nf_preface_tcp_parse_ts(opts_ok, sizeof(opts_ok),
+							&tsval, &tsecr));
+	KUNIT_EXPECT_EQ(test, tsval, 0x11223344U);
+	KUNIT_EXPECT_EQ(test, tsecr, 0x55667788U);
+	KUNIT_EXPECT_FALSE(test, nf_preface_tcp_parse_ts(opts_bad, sizeof(opts_bad),
+							 &tsval, &tsecr));
+
+	KUNIT_EXPECT_TRUE(test, nf_preface_udp_hdr_valid(48, 20, 28));
+	KUNIT_EXPECT_FALSE(test, nf_preface_udp_hdr_valid(27, 20, 8));
+	KUNIT_EXPECT_FALSE(test, nf_preface_udp_hdr_valid(40, 20, 7));
+	KUNIT_EXPECT_FALSE(test, nf_preface_udp_hdr_valid(40, 20, 21));
 }
 
 static struct kunit_case nf_preface_test_cases[] = {
@@ -174,6 +214,7 @@ static struct kunit_case nf_preface_test_cases[] = {
 	KUNIT_CASE(test_ipv6_address_boundaries),
 	KUNIT_CASE(test_config_validation),
 	KUNIT_CASE(test_tcp_validation),
+	KUNIT_CASE(test_tcp_ts_and_udp),
 	{}
 };
 

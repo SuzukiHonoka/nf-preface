@@ -84,7 +84,7 @@ sudo rmmod nf_preface
 ### DKMS Installation
 
 ```bash
-VER="0.2.2"
+VER="0.3.0"
 sudo mkdir -p "/usr/src/nf-preface-${VER}"
 sudo cp Makefile Kbuild dkms.conf nf_preface.c nf_preface_logic.h "/usr/src/nf-preface-${VER}/"
 sudo dkms add -m nf-preface -v "${VER}"

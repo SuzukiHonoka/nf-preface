@@ -17,12 +17,17 @@ state.
 | `skip_private` | `1` (`true`) | Yes (`0644`) | `1` = skip RFC 1918, CGNAT (`100.64.0.0/10`), link-local, ULA, documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), benchmarking, discard, and local NAT64 destinations. Note: loopback, unspecified, multicast, and broadcast are **always** skipped even when `skip_private=0`. |
 | `enable_ipv4` | `1` (`true`) | Yes (`0644`) | Enable IPv4 `POST_ROUTING` hook processing. |
 | `enable_ipv6` | `1` if `CONFIG_IPV6` else `0` | Yes (`0644`) | Enable IPv6 `POST_ROUTING` hook processing. Setting `1` on an IPv4-only kernel is rejected with `-EOPNOTSUPP`. |
-| `ttl` | `3` | Yes (`0644`) | Synthetic packet IPv4 TTL / IPv6 Hop Limit (`0..255`; `0` = inherit original packet TTL/Hop Limit). Values `> 255` rejected with `-EINVAL`. |
+| `ttl` | `3` | Yes (`0644`) | Synthetic TCP packet IPv4 TTL / IPv6 Hop Limit (`0..255`; `0` = inherit original packet TTL/Hop Limit). Values `> 255` rejected with `-EINVAL`. |
 | `bad_csum` | `0` (`false`) | Yes (`0644`) | `1` = XOR `0x1234` into synthetic packet TCP checksum (`CHECKSUM_NONE`). |
+| `bad_seq` | `0` (`false`) | Yes (`0644`) | `1` = subtract `10000` from synthetic TCP `seq` (`seq + len < RCV.NXT`), safely discarded by RFC 793 endpoints even with normal TTL (`ttl=0`) and valid TCP checksum. |
+| `ts_paws` | `0` (`false`) | Yes (`0644`) | `1` = when the triggering TCP packet carries RFC 7323 Timestamps, append a 12-byte Timestamp option to the synthetic TCP packet with `TSval = orig_tsval - 600000` for PAWS discard at endpoints. |
+| `udp_stun` | `0` (`false`) | Yes (`0644`) | `1` = observe eligible external UDP packets (`observe_only=1`) or inject a once-per-flow 20-byte RFC 5389 STUN Binding Request decoy (`observe_only=0`, `ACTIVE_TX=1`) ahead of the real UDP packet. |
+| `udp_ttl` | `3` | Yes (`0644`) | Synthetic UDP STUN packet IPv4 TTL / IPv6 Hop Limit (`0..255`; `0` = inherit). Separate from TCP `ttl` so TCP can run `bad_seq=1 ttl=0` while UDP keeps low TTL. |
+| `udp_port` | `0` | Yes (`0644`) | Optional UDP port filter for `udp_stun` (`0..65535`; `0` = all UDP ports, `1..65535` = match `sport == udp_port \|\| dport == udp_port`). |
 | `repeat` | `1` | Yes (`0644`) | Synthetic packet copies per flow in active mode (`1..4`). Values `< 1` or `> 4` rejected with `-EINVAL`. |
 | `fwmark` | `0x50520001` | Yes (`0644`) | Required `skb->mark` when `auto_mode=0`. Accepts decimal or `0x` hex. |
 | `oif` | `""` | Load-time (`0444`) | Optional egress interface name allowlist. Validated with `dev_valid_name()`; `"lo"` is rejected with `-EINVAL`. Empty matches all non-loopback devices. |
-| `preset` | `"ssh"` | Load-time (`0444`) | Initial payload preset: `"ssh"` or `"h2c"` only. Unknown values rejected with `-EINVAL`. |
+| `preset` | `"ssh"` | Load-time (`0444`) | Initial payload preset: `"ssh"`, `"h2c"`, or `"ftls"` (TLS 1.3 ClientHello with SNI `speedtest.net`). Unknown values rejected with `-EINVAL`. |
 | `ct_mark_bit` | `30` | Load-time (`0444`) | Bit index (`0..31`) reserved in `ct->mark` (`1 << ct_mark_bit`) in active mode. Values `> 31` rejected with `-EINVAL`. |
 
 ## Conntrack Mark Ownership (`ct->mark`)
@@ -67,16 +72,22 @@ unloaded and reloaded):
 |---|---|---|
 | `observed_v4_out_packets` | packets | Eligible outbound IPv4 TCP data packets observed (`observe_only=1`). |
 | `observed_v4_in_synack_packets` | packets | Eligible inbound IPv4 `SYN+ACK` packets observed (`observe_only=1`, `inbound_synack=1`). |
+| `observed_v4_udp_packets` | packets | Eligible external IPv4 UDP packets observed (`observe_only=1`, `udp_stun=1`). |
 | `observed_v6_out_packets` | packets | Eligible outbound IPv6 TCP data packets observed (`observe_only=1`). |
 | `observed_v6_in_synack_packets` | packets | Eligible inbound IPv6 `SYN+ACK` packets observed (`observe_only=1`, `inbound_synack=1`). |
+| `observed_v6_udp_packets` | packets | Eligible external IPv6 UDP packets observed (`observe_only=1`, `udp_stun=1`). |
 | `inject_v4_out_attempts` | flow attempts | Outbound IPv4 flows where active injection was attempted after claiming the flow. |
 | `inject_v4_out_success` | flows | Outbound IPv4 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
 | `inject_v4_in_synack_attempts` | flow attempts | Inbound IPv4 `SYN+ACK` flows where active injection was attempted (`inbound_synack=1`). |
 | `inject_v4_in_synack_success` | flows | Inbound IPv4 `SYN+ACK` flows where synthetic packet transmission succeeded. |
+| `inject_v4_udp_attempts` | flow attempts | External IPv4 UDP flows where STUN decoy injection was attempted (`udp_stun=1`). |
+| `inject_v4_udp_success` | flows | External IPv4 UDP flows where STUN decoy transmission succeeded. |
 | `inject_v6_out_attempts` | flow attempts | Outbound IPv6 flows where active injection was attempted after claiming the flow. |
 | `inject_v6_out_success` | flows | Outbound IPv6 flows where synthetic packet transmission returned `NET_XMIT_SUCCESS` or `NET_XMIT_CN`. |
 | `inject_v6_in_synack_attempts` | flow attempts | Inbound IPv6 `SYN+ACK` flows where active injection was attempted (`inbound_synack=1`). |
 | `inject_v6_in_synack_success` | flows | Inbound IPv6 `SYN+ACK` flows where synthetic packet transmission succeeded. |
+| `inject_v6_udp_attempts` | flow attempts | External IPv6 UDP flows where STUN decoy injection was attempted (`udp_stun=1`). |
+| `inject_v6_udp_success` | flows | External IPv6 UDP flows where STUN decoy transmission succeeded. |
 | `decoy_packets_sent` | packets | Total synthetic packets successfully transmitted (scales with `repeat`). |
 | `deferred_queue_drops` | packets | Deferred inbound `SYN+ACK` decoys dropped because the per-CPU queue reached its 64-skb cap. |
 | `skipped_done_packets` | packets | Packets exited early in active mode because `ct->mark` already had `ct_done_mask` set. |

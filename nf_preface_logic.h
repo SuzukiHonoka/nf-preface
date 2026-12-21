@@ -17,10 +17,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 #endif
 
-#define NF_PREFACE_VERSION		"0.2.2"
+#define NF_PREFACE_VERSION		"0.3.0"
 #define NF_PREFACE_MAX_PAYLOAD		1400U
 #define NF_PREFACE_TTL_MAX		255U
 #define NF_PREFACE_REPEAT_MIN		1U
@@ -30,6 +32,12 @@ typedef uint32_t u32;
 #define NF_PREFACE_IP4_MIN_IHL		5U
 #define NF_PREFACE_TCP_MIN_DOFF		5U
 #define NF_PREFACE_TCP_MAX_DOFF		15U
+#define NF_PREFACE_TCP_TS_OPT_LEN	12U
+#define NF_PREFACE_BAD_SEQ_DELTA	10000U
+#define NF_PREFACE_PAWS_TS_DELTA	600000U
+#define NF_PREFACE_UDP_HDR_LEN		8U
+#define NF_PREFACE_UDP_PORT_MAX		65535U
+#define NF_PREFACE_STUN_LEN		20U
 
 /* ---------- Parameter Validation Helpers ---------- */
 
@@ -57,7 +65,23 @@ static inline bool nf_preface_preset_valid(const char *name)
 {
 	if (!name)
 		return false;
-	return strcmp(name, "ssh") == 0 || strcmp(name, "h2c") == 0;
+	return strcmp(name, "ssh") == 0 ||
+	       strcmp(name, "h2c") == 0 ||
+	       strcmp(name, "ftls") == 0;
+}
+
+static inline bool nf_preface_udp_port_valid(unsigned int val)
+{
+	return val <= NF_PREFACE_UDP_PORT_MAX;
+}
+
+static inline bool nf_preface_udp_port_matches(unsigned int filter,
+					       u16 sport_host,
+					       u16 dport_host)
+{
+	if (filter == 0)
+		return true;
+	return sport_host == filter || dport_host == filter;
 }
 
 static inline bool nf_preface_synack_delay_valid(unsigned int val)
@@ -227,6 +251,75 @@ static inline bool nf_preface_tcp_flags_is_synack(bool syn, bool ack,
 						  bool fin, bool rst)
 {
 	return syn && ack && !fin && !rst;
+}
+
+static inline u32 nf_preface_decoy_tcp_seq(u32 base_seq, u32 seq_offset,
+					   bool use_bad_seq)
+{
+	u32 seq = base_seq + seq_offset;
+
+	if (use_bad_seq)
+		seq -= NF_PREFACE_BAD_SEQ_DELTA;
+
+	return seq;
+}
+
+static inline bool nf_preface_tcp_parse_ts(const u8 *opts,
+					   unsigned int opts_len,
+					   u32 *tsval_out,
+					   u32 *tsecr_out)
+{
+	unsigned int i = 0;
+
+	if (!opts || !tsval_out || !tsecr_out)
+		return false;
+
+	while (i < opts_len) {
+		u8 kind = opts[i];
+		u8 olen;
+
+		if (kind == 0)
+			break;
+		if (kind == 1) {
+			i++;
+			continue;
+		}
+		if (i + 1U >= opts_len)
+			break;
+		olen = opts[i + 1U];
+		if (olen < 2U || olen > opts_len - i)
+			break;
+		if (kind == 8U && olen == 10U) {
+			*tsval_out = ((u32)opts[i + 2U] << 24) |
+				     ((u32)opts[i + 3U] << 16) |
+				     ((u32)opts[i + 4U] << 8) |
+				     (u32)opts[i + 5U];
+			*tsecr_out = ((u32)opts[i + 6U] << 24) |
+				     ((u32)opts[i + 7U] << 16) |
+				     ((u32)opts[i + 8U] << 8) |
+				     (u32)opts[i + 9U];
+			return true;
+		}
+		i += olen;
+	}
+
+	return false;
+}
+
+/* ---------- UDP Header Validation ---------- */
+
+static inline bool nf_preface_udp_hdr_valid(unsigned int skb_len,
+					    unsigned int l4_off,
+					    unsigned int udp_len)
+{
+	if (l4_off > skb_len)
+		return false;
+	if (skb_len - l4_off < NF_PREFACE_UDP_HDR_LEN)
+		return false;
+	if (udp_len < NF_PREFACE_UDP_HDR_LEN)
+		return false;
+
+	return udp_len <= skb_len - l4_off;
 }
 
 #endif /* _NF_PREFACE_LOGIC_H */
