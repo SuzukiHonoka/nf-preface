@@ -68,23 +68,48 @@ def get_undefined_symbols(obj_path: str, nm_bin: str) -> list[str]:
 
 
 def symbol_exported_in_tree(kdir: str, sym: str) -> bool:
-    # Match EXPORT_SYMBOL*(sym) or EXPORT_PER_CPU_SYMBOL*(sym) or SYM_FUNC_* / asm exports
-    pattern = rf"EXPORT_(PER_CPU_)?SYMBOL(_GPL|_NS|_NS_GPL)?\s*\(\s*{re.escape(sym)}\s*[,)]"
+    # Handle macro-generated kernel/params.c exports:
+    # STANDARD_PARAM_DEF(uint, ...) expands to EXPORT_SYMBOL(param_{ops,get,set}_uint)
+    param_match = re.match(r"^param_(?:ops|get|set)_([a-z0-9_]+)$", sym)
+    if param_match:
+        params_c = os.path.join(kdir, "kernel", "params.c")
+        if os.path.isfile(params_c):
+            pat = rf"\bSTANDARD_PARAM_DEF\s*\(\s*{re.escape(param_match.group(1))}\s*,"
+            res = subprocess.run(
+                ["grep", "-qE", pat, params_c],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return True
+
+    # Handle macro-generated kernel/locking/spinlock.c exports:
+    # BUILD_LOCK_OPS(spin, raw_spinlock) expands to EXPORT_SYMBOL(_raw_spin_lock*)
+    lock_match = re.match(r"^_raw_(spin|read|write)_lock(?:_irq|_irqsave|_bh)?$", sym)
+    if lock_match:
+        spinlock_c = os.path.join(kdir, "kernel", "locking", "spinlock.c")
+        if os.path.isfile(spinlock_c):
+            pat = rf"\bBUILD_LOCK_OPS\s*\(\s*{re.escape(lock_match.group(1))}\s*,"
+            res = subprocess.run(
+                ["grep", "-qE", pat, spinlock_c],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return True
+
+    # Match EXPORT_SYMBOL*(sym) or EXPORT_PER_CPU_SYMBOL*(sym) across C/H/S sources
+    pattern = (
+        rf"\bEXPORT_(PER_CPU_)?SYMBOL"
+        rf"(_GPL|_NS|_NS_GPL|_NOCFI|_IF_KUNIT|_FOR_MODULES)?"
+        rf"\s*\(\s*{re.escape(sym)}\s*[,)]"
+    )
     res = subprocess.run(
         ["grep", "-rqE", "--include=*.c", "--include=*.h", "--include=*.S", pattern, kdir],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    if res.returncode == 0:
-        return True
-    # Also check arch assembly EXPORT_SYMBOL / SYM_FUNC_START / _GLOBAL exports
-    alt_pattern = rf"\b(EXPORT_SYMBOL|EXPORT_SYMBOL_GPL|EXPORT_SYMBOL_NOCFI)\s*\(\s*{re.escape(sym)}\s*\)"
-    res2 = subprocess.run(
-        ["grep", "-rqE", "--include=*.S", "--include=*.c", alt_pattern, kdir],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return res2.returncode == 0
+    return res.returncode == 0
 
 
 def main() -> int:

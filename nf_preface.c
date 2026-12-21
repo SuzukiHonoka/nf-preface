@@ -745,8 +745,8 @@ static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
 			kfree_skb(skb);
 			continue;
 		}
-		if (unlikely(!dst || !dst->dev || dst->obsolete > 0 ||
-			     !(dst->dev->flags & IFF_UP))) {
+		if (unlikely(!dst || !dst->dev || READ_ONCE(dst->obsolete) > 0 ||
+			     !(READ_ONCE(dst->dev->flags) & IFF_UP))) {
 			kfree_skb(skb);
 			nf_preface_stat_inc(tx_errors);
 			continue;
@@ -1657,11 +1657,19 @@ static void drain_deferred_queues(void)
 	if (!READ_ONCE(deferred_ready))
 		return;
 
+	/* Ensure disabling stores are visible before purging queues on all CPUs. */
+	smp_mb();
+
 	for_each_possible_cpu(cpu) {
 		struct nf_preface_deferred_q *q = per_cpu_ptr(&pcpu_deferred, cpu);
 		unsigned long flags;
 
+		spin_lock_irqsave(&q->lock, flags);
+		__skb_queue_purge(&q->list);
+		spin_unlock_irqrestore(&q->lock, flags);
+
 		hrtimer_cancel(&q->timer);
+
 		spin_lock_irqsave(&q->lock, flags);
 		__skb_queue_purge(&q->list);
 		spin_unlock_irqrestore(&q->lock, flags);

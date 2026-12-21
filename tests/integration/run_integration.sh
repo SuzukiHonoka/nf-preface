@@ -435,52 +435,143 @@ test_active_tx_if_compiled() {
 		return 0
 	fi
 
-	log "Testing EXPERIMENTAL ACTIVE_TX=1 outbound + deferred inbound SYN+ACK paths"
+	log "Testing EXPERIMENTAL ACTIVE_TX=1 outbound path (inbound_synack=0)"
 	echo 0 > /sys/module/nf_preface/parameters/skip_private
 	echo 1 > /sys/module/nf_preface/parameters/bad_csum
 	echo 2 > /sys/module/nf_preface/parameters/ttl
-	echo 1000 > /sys/module/nf_preface/parameters/synack_delay_us
-	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
+	echo 0 > /sys/module/nf_preface/parameters/inbound_synack
 	echo 0 > /sys/module/nf_preface/parameters/observe_only
 	echo 1 > /sys/module/nf_preface/parameters/enabled
 
 	verify_tcp_transfer 4 10.200.2.2 19020
 	verify_tcp_transfer 6 fd00:200:2::2 19021
-	# Allow deferred 1ms hrtimer callbacks to complete
-	sleep 0.1
 
-	local v4_out v4_in v6_out v6_in sent aerr terr
+	local v4_out v6_out sent_out aerr terr
 	v4_out="$(stat_val inject_v4_out_success)"
-	v4_in="$(stat_val inject_v4_in_synack_success)"
 	v6_out="$(stat_val inject_v6_out_success)"
-	v6_in="$(stat_val inject_v6_in_synack_success)"
-	sent="$(stat_val decoy_packets_sent)"
+	sent_out="$(stat_val decoy_packets_sent)"
 	aerr="$(stat_val alloc_errors)"
 	terr="$(stat_val tx_errors)"
 
 	[[ "${v4_out:-0}" -gt 0 ]] || fail "Expected inject_v4_out_success > 0"
-	[[ "${v4_in:-0}" -gt 0 ]] || fail "Expected inject_v4_in_synack_success > 0"
 	[[ "${v6_out:-0}" -gt 0 ]] || fail "Expected inject_v6_out_success > 0"
-	[[ "${v6_in:-0}" -gt 0 ]] || fail "Expected inject_v6_in_synack_success > 0"
-	[[ "${sent:-0}" -ge 4 ]] || fail "Expected decoy_packets_sent >= 4, got ${sent:-0}"
+	[[ "${sent_out:-0}" -ge 2 ]] || fail "Expected decoy_packets_sent >= 2, got ${sent_out:-0}"
 	[[ "${aerr:-0}" -eq 0 ]] || fail "Expected alloc_errors == 0, got ${aerr:-0}"
 	[[ "${terr:-0}" -eq 0 ]] || fail "Expected tx_errors == 0, got ${terr:-0}"
-	log "PASS: ACTIVE_TX=1 verified (v4_out=${v4_out} v4_in=${v4_in} v6_out=${v6_out} v6_in=${v6_in} sent=${sent})"
+	log "PASS: ACTIVE_TX=1 outbound verified (v4_out=${v4_out} v6_out=${v6_out} sent=${sent_out})"
+
+	log "Testing EXPERIMENTAL ACTIVE_TX=1 deferred inbound SYN+ACK path (synack_delay_us=1000)"
+	echo 1000 > /sys/module/nf_preface/parameters/synack_delay_us
+	echo 1 > /sys/module/nf_preface/parameters/inbound_synack
+
+	verify_tcp_transfer 4 10.200.2.2 19022
+	verify_tcp_transfer 6 fd00:200:2::2 19023
+	# Allow deferred 1ms hrtimer callbacks to complete
+	sleep 0.1
+
+	local v4_in v6_in sent_in
+	v4_in="$(stat_val inject_v4_in_synack_success)"
+	v6_in="$(stat_val inject_v6_in_synack_success)"
+	sent_in="$(stat_val decoy_packets_sent)"
+	aerr="$(stat_val alloc_errors)"
+	terr="$(stat_val tx_errors)"
+
+	[[ "${v4_in:-0}" -gt 0 ]] || fail "Expected inject_v4_in_synack_success > 0"
+	[[ "${v6_in:-0}" -gt 0 ]] || fail "Expected inject_v6_in_synack_success > 0"
+	[[ "${sent_in:-0}" -ge $((sent_out + 2)) ]] || \
+		fail "Expected decoy_packets_sent >= $((sent_out + 2)), got ${sent_in:-0}"
+	[[ "${aerr:-0}" -eq 0 ]] || fail "Expected alloc_errors == 0, got ${aerr:-0}"
+	[[ "${terr:-0}" -eq 0 ]] || fail "Expected tx_errors == 0, got ${terr:-0}"
+	log "PASS: ACTIVE_TX=1 deferred inbound SYN+ACK verified (v4_in=${v4_in} v6_in=${v6_in} sent=${sent_in})"
 
 	log "Testing runtime disable immediately stops pending deferred SYN+ACK transmissions"
 	echo 10000 > /sys/module/nf_preface/parameters/synack_delay_us
-	verify_tcp_transfer 4 10.200.2.2 19022
-	echo 0 > /sys/module/nf_preface/parameters/enabled
-	local sent_after_disable in_after_disable sent_later in_later
-	sent_after_disable="$(stat_val decoy_packets_sent)"
-	in_after_disable="$(stat_val inject_v4_in_synack_success)"
-	sleep 0.1
-	sent_later="$(stat_val decoy_packets_sent)"
-	in_later="$(stat_val inject_v4_in_synack_success)"
-	[[ "$sent_later" -eq "$sent_after_disable" ]] || \
-		fail "Deferred packet sent AFTER enabled=0! (${sent_after_disable} -> ${sent_later})"
-	[[ "$in_later" -eq "$in_after_disable" ]] || \
-		fail "Deferred inbound counter increased AFTER enabled=0! (${in_after_disable} -> ${in_later})"
+	local ready_file
+	ready_file="$(mktemp -u)"
+	ip netns exec "$NS_SERVER" python3 - "$ready_file" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.200.2.2", 19024))
+s.listen(32)
+with open(sys.argv[1], "w") as f:
+    f.write("ready\n")
+for _ in range(16):
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        break
+s.close()
+PY
+	FW_SERVER_PID=$!
+	local tries=0
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		if [[ "$tries" -gt 150 ]]; then
+			rm -f "$ready_file"
+			fail "Deferred disable test listener did not become ready"
+		fi
+		sleep 0.1
+	done
+	rm -f "$ready_file"
+
+	# Connect rapidly so SYN+ACK enqueues a 10ms deferred decoy, then IMMEDIATELY
+	# write enabled=0 before the 10ms hrtimer can fire, and verify both that at
+	# least one queued decoy was cancelled AND zero transmissions occur afterwards.
+	ip netns exec "$NS_CLIENT" python3 - <<'PY' || fail "Runtime disable deferred-TX check failed"
+import socket, time
+
+def read_stats():
+    out = {}
+    with open("/proc/nf_preface/stats", "r") as f:
+        for line in f:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                toks = v.strip().split()
+                if toks and toks[0].isdigit():
+                    out[k.strip()] = int(toks[0])
+    return out
+
+before = read_stats()
+socks = []
+for _ in range(4):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(("10.200.2.2", 19024))
+    socks.append(s)
+
+# Disable immediately while the 10ms deferred decoys are still pending
+with open("/sys/module/nf_preface/parameters/enabled", "w") as f:
+    f.write("0\n")
+
+after_disable = read_stats()
+for s in socks:
+    s.close()
+
+time.sleep(0.08)
+later = read_stats()
+
+att_delta = after_disable["inject_v4_in_synack_attempts"] - before["inject_v4_in_synack_attempts"]
+suc_delta = after_disable["inject_v4_in_synack_success"] - before["inject_v4_in_synack_success"]
+assert att_delta >= 4, f"Expected >=4 deferred attempts, got {att_delta}"
+assert suc_delta < att_delta, (
+    f"Expected at least one queued decoy cancelled before firing "
+    f"(attempts_delta={att_delta}, success_delta={suc_delta})"
+)
+assert later["decoy_packets_sent"] == after_disable["decoy_packets_sent"], (
+    f"Deferred packet sent AFTER enabled=0! "
+    f"({after_disable['decoy_packets_sent']} -> {later['decoy_packets_sent']})"
+)
+assert later["inject_v4_in_synack_success"] == after_disable["inject_v4_in_synack_success"], (
+    f"Deferred inbound counter increased AFTER enabled=0! "
+    f"({after_disable['inject_v4_in_synack_success']} -> {later['inject_v4_in_synack_success']})"
+)
+print(f"cancelled={att_delta - suc_delta}/{att_delta} post_disable_delta=0")
+PY
+	kill "$FW_SERVER_PID" 2>/dev/null || true
+	wait "$FW_SERVER_PID" 2>/dev/null || true
+	FW_SERVER_PID=""
 	log "PASS: enabled=0 drained pending deferred queue with zero post-disable transmissions"
 
 	# Restore passive enabled state for remaining tests
@@ -497,6 +588,10 @@ test_concurrent_config_and_traffic() {
 			echo 1 > /sys/module/nf_preface/parameters/skip_private
 			echo 1 > /sys/module/nf_preface/parameters/inbound_synack
 			echo 0 > /sys/module/nf_preface/parameters/inbound_synack
+			if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+				echo 0 > /sys/module/nf_preface/parameters/observe_only
+				echo 1 > /sys/module/nf_preface/parameters/observe_only
+			fi
 			echo 4 > /sys/module/nf_preface/parameters/ttl
 			echo 3 > /sys/module/nf_preface/parameters/ttl
 			printf 'SSH-2.0-ConcurrentTest\r\n' > /proc/nf_preface/payload
@@ -515,7 +610,11 @@ test_reload_stress() {
 	log "Testing repeated load/unload lifecycle (10 iterations)"
 	rmmod nf_preface
 	for _ in $(seq 1 10); do
-		insmod "$MODULE_PATH" enabled=1 observe_only=1
+		if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+			insmod "$MODULE_PATH" enabled=1 observe_only=0 inbound_synack=1 synack_delay_us=1000
+		else
+			insmod "$MODULE_PATH" enabled=1 observe_only=1
+		fi
 		cat /proc/nf_preface/stats >/dev/null
 		rmmod nf_preface
 	done
