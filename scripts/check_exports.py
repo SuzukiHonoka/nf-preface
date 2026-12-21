@@ -98,10 +98,27 @@ def symbol_exported_in_tree(kdir: str, sym: str) -> bool:
             if res.returncode == 0:
                 return True
 
-    # Match EXPORT_SYMBOL*(sym) or EXPORT_PER_CPU_SYMBOL*(sym) across C/H/S sources
+    # Handle macro-generated drivers/char/random.c exports:
+    # DEFINE_BATCHED_ENTROPY(u16) expands to EXPORT_SYMBOL(get_random_u16)
+    rng_match = re.match(r"^get_random_(u8|u16|u32|u64)$", sym)
+    if rng_match:
+        random_c = os.path.join(kdir, "drivers", "char", "random.c")
+        if os.path.isfile(random_c):
+            pat = rf"\bDEFINE_BATCHED_ENTROPY\s*\(\s*{re.escape(rng_match.group(1))}\s*\)"
+            res = subprocess.run(
+                ["grep", "-qE", pat, random_c],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return True
+
+    # Match EXPORT_SYMBOL*(sym), EXPORT_PER_CPU_SYMBOL*(sym), EXPORT_INDIRECT_CALLABLE(sym),
+    # and EXPORT_IPV6_MOD(sym) across C/H/S sources.
     pattern = (
-        rf"\bEXPORT_(PER_CPU_)?SYMBOL"
+        rf"\b(EXPORT_(PER_CPU_)?SYMBOL"
         rf"(_GPL|_NS|_NS_GPL|_NOCFI|_IF_KUNIT|_FOR_MODULES)?"
+        rf"|EXPORT_INDIRECT_CALLABLE|EXPORT_IPV6_MOD)"
         rf"\s*\(\s*{re.escape(sym)}\s*[,)]"
     )
     res = subprocess.run(
