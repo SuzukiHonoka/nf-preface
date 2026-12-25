@@ -53,6 +53,9 @@ namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
    - Rolls back all prior steps cleanly if any step fails.
 2. **Exit (`nf_preface_exit`)**:
    - Removes `/proc/nf_preface` first (waits for active `/proc` I/O).
-   - Unregisters Netfilter hooks (waits for active hook executions via `synchronize_net()`)
-     and releases conntrack netns references via `nf_ct_netns_put()`.
+   - Unregisters Netfilter hooks, then calls `synchronize_net()` to wait for hook
+     executions still in flight (`nf_unregister_net_hook()` does not wait itself).
+   - With `ACTIVE_TX=1`, cancels the per-CPU deferred timers and purges their queues.
+     This must follow `synchronize_net()`, since an in-flight hook can arm a timer.
+   - Releases conntrack netns references via `nf_ct_netns_put()`.
    - Clears `active_payload`, runs `synchronize_rcu()` + `rcu_barrier()`, and frees the final payload.

@@ -621,6 +621,80 @@ test_reload_stress() {
 	log "PASS: 10 load/unload cycles completed cleanly"
 }
 
+# Unload while SYN+ACKs are being forwarded, so hooks are in flight and deferred
+# timers are pending during nf_preface_exit(). Expects the module to be unloaded.
+test_unload_under_traffic() {
+	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
+		return 0
+	fi
+
+	local cycles="${UNLOAD_CYCLES:-30}" port=19030 ready_file tries=0 i attempts
+	log "Testing unload under live SYN+ACK traffic (${cycles} cycles)"
+	ready_file="$(mktemp -u)"
+	ip netns exec "$NS_SERVER" python3 - "$port" "$ready_file" <<'PY' &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.200.2.2", int(sys.argv[1])))
+s.listen(512)
+with open(sys.argv[2], "w") as f:
+    f.write("ready\n")
+while True:
+    conn, _ = s.accept()
+    conn.close()
+PY
+	FW_SERVER_PID=$!
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		[[ "$tries" -le 150 ]] || fail "Unload test listener did not become ready"
+		sleep 0.1
+	done
+	rm -f "$ready_file"
+
+	# RST on close (SO_LINGER 0) avoids exhausting ports through TIME_WAIT.
+	ip netns exec "$NS_CLIENT" python3 - "$port" <<'PY' &
+import os, socket, struct, sys
+for _ in range(3):
+    if os.fork() == 0:
+        break
+parent = os.getppid()
+while os.getppid() == parent:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    try:
+        s.connect(("10.200.2.2", int(sys.argv[1])))
+    except OSError:
+        pass
+    s.close()
+PY
+	SERVER_PID=$!
+
+	for ((i = 1; i <= cycles; i++)); do
+		# Alternate short delays (callbacks running) and long ones (timers that
+		# would outlive a broken unload).
+		insmod "$MODULE_PATH" enabled=1 observe_only=0 inbound_synack=1 \
+			skip_private=0 bad_csum=1 synack_delay_us="$((i % 2 ? 10000 : 50))"
+		tries=0
+		while :; do
+			attempts="$(stat_val inject_v4_in_synack_attempts)"
+			[[ "${attempts:-0}" -lt 20 ]] || break
+			tries=$((tries + 1))
+			[[ "$tries" -le 200 ]] || fail "No SYN+ACK traffic reached the hook (cycle $i)"
+			sleep 0.02
+		done
+		rmmod nf_preface
+	done
+
+	kill "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
+	wait "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
+	SERVER_PID=""
+	FW_SERVER_PID=""
+	# Outlast the maximum synack_delay_us so a leaked timer fires before the dmesg check.
+	sleep 0.1
+	log "PASS: ${cycles} unloads under live SYN+ACK traffic"
+}
+
 run_kunit_if_present
 setup_topology
 test_parameter_validation
@@ -628,6 +702,7 @@ test_networking_and_firewall
 test_active_tx_if_compiled
 test_concurrent_config_and_traffic
 test_reload_stress
+test_unload_under_traffic
 check_kmemleak
 check_dmesg_clean
 log "ALL ISOLATED VM INTEGRATION TESTS PASSED"
