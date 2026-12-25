@@ -612,10 +612,18 @@ struct nf_preface_stats_snapshot {
 static DEFINE_PER_CPU(struct nf_preface_stats, pcpu_stats);
 
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
+/*
+ * @armed is protected by @lock and is true from the moment the timer is started
+ * until its callback decides, under @lock, not to rearm. hrtimer_active() cannot
+ * be used for this: it stays true after the callback has dropped @lock for the
+ * last time, so a concurrent enqueue could skip starting the timer and strand
+ * its skb.
+ */
 struct nf_preface_deferred_q {
 	spinlock_t lock;
 	struct sk_buff_head list;
 	struct hrtimer timer;
+	bool armed;
 };
 
 static DEFINE_PER_CPU(struct nf_preface_deferred_q, pcpu_deferred);
@@ -877,6 +885,7 @@ static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
 	spin_lock_irqsave(&q->lock, flags);
 	if (unlikely(!global_active)) {
 		__skb_queue_purge(&q->list);
+		q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -925,19 +934,18 @@ static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
 	if (unlikely(!READ_ONCE(enabled) || READ_ONCE(observe_only) ||
 		     !READ_ONCE(inbound_synack))) {
 		__skb_queue_purge(&q->list);
+		q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	next = skb_peek(&q->list);
 	if (next) {
-		ktime_t delta = ktime_sub(next->tstamp, ktime_get());
-
-		if (delta <= 0)
-			delta = ns_to_ktime(1000);
-		hrtimer_forward_now(timer, delta);
+		/* Absolute deadline; if already past, the timer refires at once. */
+		hrtimer_set_expires(timer, next->tstamp);
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_RESTART;
 	}
+	q->armed = false;
 	spin_unlock_irqrestore(&q->lock, flags);
 	return HRTIMER_NORESTART;
 }
@@ -966,10 +974,11 @@ static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
 
 	skb->tstamp = ktime_add_us(ktime_get(), delay_us);
 	__skb_queue_tail(&q->list, skb);
-	if (!hrtimer_active(&q->timer))
-		hrtimer_start(&q->timer,
-			      ns_to_ktime((u64)delay_us * NSEC_PER_USEC),
-			      HRTIMER_MODE_REL_SOFT);
+	if (!q->armed) {
+		q->armed = true;
+		hrtimer_start(&q->timer, skb->tstamp,
+			      HRTIMER_MODE_ABS_PINNED_SOFT);
+	}
 	spin_unlock_irqrestore(&q->lock, flags);
 	put_cpu_ptr(&pcpu_deferred);
 	return 0;
@@ -2097,6 +2106,12 @@ static void drain_deferred_queues(void)
 
 		spin_lock_irqsave(&q->lock, flags);
 		__skb_queue_purge(&q->list);
+		/*
+		 * A cancelled timer never runs its callback, so clear @armed here.
+		 * If a racing enqueue restarted the timer, leave it to the callback.
+		 */
+		if (!hrtimer_active(&q->timer))
+			q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 	}
 }
@@ -2185,12 +2200,13 @@ static int __init nf_preface_init(void)
 
 			spin_lock_init(&q->lock);
 			__skb_queue_head_init(&q->list);
+			q->armed = false;
 #ifdef NF_PREFACE_HAVE_HRTIMER_SETUP
 			hrtimer_setup(&q->timer, nf_preface_deferred_cb,
-				      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+				      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_SOFT);
 #else
 			hrtimer_init(&q->timer, CLOCK_MONOTONIC,
-				     HRTIMER_MODE_REL_SOFT);
+				     HRTIMER_MODE_ABS_PINNED_SOFT);
 			q->timer.function = nf_preface_deferred_cb;
 #endif
 		}
@@ -2279,6 +2295,8 @@ err_cleanup:
 #endif
 	if (v4_hook_reg)
 		nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+	/* Wait for in-flight hooks: they may still queue skbs and arm timers. */
+	synchronize_net();
 	drain_deferred_queues();
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
 	WRITE_ONCE(deferred_ready, false);
@@ -2307,7 +2325,13 @@ static void __exit nf_preface_exit(void)
 #endif
 	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
 
-	/* All hooks are unregistered; cancel timers and free queued skbs. */
+	/*
+	 * nf_unregister_net_hook() does not wait for hooks already running on
+	 * other CPUs. Wait here, or one could arm a timer after the drain below.
+	 */
+	synchronize_net();
+
+	/* No hook can enqueue any more; cancel timers and free queued skbs. */
 	drain_deferred_queues();
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
 	WRITE_ONCE(deferred_ready, false);
