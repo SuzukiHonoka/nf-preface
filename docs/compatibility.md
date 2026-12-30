@@ -34,6 +34,7 @@ Optional kernel options handled cleanly at compile time:
 | Ubuntu 24.04 distro kernel | Required | GCC (`W=1`), Sparse (`C=2 W=1`, standard + `ACTIVE_TX=1`), DKMS | **CI verified** |
 | Linux 6.18 LTS (`6.18.70`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_setup`) | **CI matrix target** (`nf_preface.o` + export audit + KUnit) |
 | Linux 7.0 (`7.0`, Ubuntu `7.0.0-43/48-generic`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_setup`) | **CI matrix target**; v0.2.1 passive build + DKMS MOK signing + WAN `iperf3` verified on bare-metal Ubuntu `7.0.0-43-generic` |
+| Linux 7.3 LTS (`7.3`) | Required | GCC (`W=1`), standard + `ACTIVE_TX=1` (`hrtimer_setup`) | **CI matrix target** (`nf_preface.o` + export audit + KUnit); benefits automatically from stabilized SLUB sheaves and BIG TCP UDP tunnel support |
 
 ## Target vs. Verified Architecture Matrix
 
