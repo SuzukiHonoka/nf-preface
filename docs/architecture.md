@@ -33,8 +33,8 @@ namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
 
 | Shared Resource | Writer Synchronization | Reader Synchronization | Reclamation / Notes |
 |---|---|---|---|
-| Runtime parameters (`enabled`, `observe_only`, `ttl`, etc.) | Serialized by `config_mutex`; stored with `WRITE_ONCE()` | Lockless `READ_ONCE()` in hooks and `/proc` | Prevents KCSAN data races and invalid cross-parameter transitions (e.g. `observe_only=0` + `inbound_synack=1`). |
-| Load-time parameters (`oif`, `preset`, `ct_mark_bit`, `ct_done_mask`) | Validated once in `nf_preface_init()` | Plain read (immutable after init) | `0444` sysfs attributes. |
+| Runtime parameters (`enabled`, `observe_only`, `ttl`, etc.) | Serialized by `config_mutex`; stored with `WRITE_ONCE()` in `__read_mostly` globals and mirrored to `static_key` jump labels for hot-path booleans | Lockless `static_branch_*()` / `READ_ONCE()` in hooks and `/proc` | Prevents KCSAN data races, avoids false sharing with control-plane locks, and eliminates data-cache loads for hot-path feature toggles. |
+| Load-time parameters (`oif`, `preset`, `ct_mark_bit`, `ct_done_mask`) | Validated once in `nf_preface_init()`; `oif_ifindex` cached via `register_netdevice_notifier()` when `oif` is set | Plain read / `READ_ONCE(oif_ifindex)` (integer compare instead of `strncmp()`) | `0444` sysfs attributes. |
 | `active_payload` (`__rcu`) | Serialized by `payload_write_mutex`; published via `rcu_assign_pointer()` | Packet hooks: `rcu_read_lock()` + `rcu_dereference()`. `/proc` read: `payload_write_mutex` + `GFP_KERNEL` copy | Previous payloads freed via `kfree_rcu()`. Exit path clears pointer under mutex and runs `synchronize_rcu()` + `rcu_barrier()`. |
 | `pcpu_stats` | `get_cpu_ptr()` + `u64_stats_update_begin_irqsave()` | `/proc/nf_preface/stats`: `u64_stats_fetch_begin()` / `u64_stats_fetch_retry()` | Tear-free 64-bit counters on 32-bit architectures; zero-overhead no-op sync on 64-bit; `CONFIG_DEBUG_PREEMPT`-safe. |
 | `ct->mark` bit | Atomic `try_cmpxchg()` + `nf_conntrack_event_cache(IPCT_MARK, ct)` | `READ_ONCE(ct->mark)` | Touched **only** in active mode on confirmed, eligible external TCP flows. Never modified in passive mode. |
@@ -45,14 +45,21 @@ namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
    - Validates all load-time parameters before allocating resources.
    - Initializes per-CPU `u64_stats_sync` structures across all possible CPUs.
    - Allocates initial RCU payload using `struct_size()`.
-   - Acquires `nf_conntrack` base hooks in `init_net` via `nf_ct_netns_get()`
-     for IPv4 (and IPv6 when `CONFIG_IPV6`) so conntrack entries are populated
-     even on hosts without pre-existing stateful firewall rules.
-   - Registers IPv4 hook, then IPv6 hook (if `CONFIG_IPV6`).
+   - Registers a `netdevice` notifier to cache `oif_ifindex` if `oif` is set.
    - Creates `/proc/nf_preface/{stats,payload}` (if `CONFIG_PROC_FS`).
+   - Synchronizes `static_key` jump labels and lazily registers IPv4/IPv6
+     Netfilter hooks and `nf_ct_netns_get()` conntrack references **only** when
+     `enabled=1` and the corresponding address family is enabled (zero hook or
+     conntrack overhead when loaded with the default `enabled=0`).
    - Rolls back all prior steps cleanly if any step fails.
-2. **Exit (`nf_preface_exit`)**:
+2. **Runtime enable/disable (`param_set_enabled`, `param_set_enable_ipv4/6`)**:
+   - Under `config_mutex`, registers `nf_ct_netns_get()` + Netfilter hooks on
+     enable, and unregisters hooks -> `synchronize_net()` -> drains deferred
+     queues -> releases `nf_ct_netns_put()` on disable.
+3. **Exit (`nf_preface_exit`)**:
    - Removes `/proc/nf_preface` first (waits for active `/proc` I/O).
-   - Unregisters Netfilter hooks (waits for active hook executions via `synchronize_net()`)
-     and releases conntrack netns references via `nf_ct_netns_put()`.
+   - Under `config_mutex`, clears `module_ready` and `enabled`, unregisters any
+     active Netfilter hooks, waits for in-flight hooks via `synchronize_net()`,
+     drains deferred queues, and releases any held conntrack netns references.
+   - Unregisters the `oif` `netdevice` notifier (if registered).
    - Clears `active_payload`, runs `synchronize_rcu()` + `rcu_barrier()`, and frees the final payload.

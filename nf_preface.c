@@ -26,6 +26,8 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/cache.h>
+#include <linux/jump_label.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
@@ -118,11 +120,19 @@ static const u8 preset_ftls[] = {
  * 1. Mutable runtime parameters (enabled, observe_only, auto_mode,
  *    inbound_synack, skip_private, ttl, bad_csum, repeat, fwmark,
  *    enable_ipv4, enable_ipv6):
- *      - Writers: serialized by config_mutex, published with WRITE_ONCE().
- *      - Readers (packet hooks / proc): lockless via READ_ONCE().
+ *      - Writers: serialized by config_mutex, published with WRITE_ONCE()
+ *        and mirrored into static_key jump labels for hot-path booleans.
+ *      - Readers (packet hooks / proc): lockless via static_branch_*() or
+ *        READ_ONCE().
+ *      - Hook lifecycle: IPv4/IPv6 Netfilter hooks and nf_conntrack netns
+ *        references are registered lazily only when enabled=1 and the
+ *        corresponding address family is enabled, eliminating hook and
+ *        conntrack overhead when disabled.
  *
  * 2. Load-time immutable parameters (oif, preset, ct_mark_bit, ct_done_mask):
- *      - Validated during init and never modified afterwards.
+ *      - Validated during init and never modified afterwards. When oif is set,
+ *        its init_net ifindex is cached via a netdevice notifier so packet
+ *        hooks compare an integer instead of calling strncmp().
  *
  * 3. Active payload (active_payload):
  *      - Writers and sleepable /proc readers: serialized by payload_write_mutex.
@@ -143,30 +153,65 @@ static const u8 preset_ftls[] = {
 static DEFINE_MUTEX(config_mutex);
 static DEFINE_MUTEX(payload_write_mutex);
 
+/* Protected by config_mutex. */
+static bool module_ready;
+static bool v4_active;
+#if IS_ENABLED(CONFIG_IPV6)
+static bool v6_active;
+#endif
+
 /* ---------- Validated Module Parameters ---------- */
 
-static bool enabled;
-static bool observe_only = true;
-static bool auto_mode = true;
-static bool inbound_synack;
-static bool skip_private = true;
-static unsigned int ttl = 3;
-static bool bad_csum;
-static bool bad_seq;
-static bool ts_paws;
-static bool udp_stun;
-static unsigned int udp_ttl = 3;
-static unsigned int udp_port;
-static unsigned int repeat = 1;
-static unsigned int synack_delay_us = 1000;
-static unsigned int fwmark = 0x50520001;
-static bool enable_ipv4 = true;
-static bool enable_ipv6 = IS_ENABLED(CONFIG_IPV6);
+static bool enabled __read_mostly;
+static bool observe_only __read_mostly = true;
+static bool auto_mode __read_mostly = true;
+static bool inbound_synack __read_mostly;
+static bool skip_private __read_mostly = true;
+static unsigned int ttl __read_mostly = 3;
+static bool bad_csum __read_mostly;
+static bool bad_seq __read_mostly;
+static bool ts_paws __read_mostly;
+static bool udp_stun __read_mostly;
+static unsigned int udp_ttl __read_mostly = 3;
+static unsigned int udp_port __read_mostly;
+static unsigned int repeat __read_mostly = 1;
+static unsigned int synack_delay_us __read_mostly = 1000;
+static unsigned int fwmark __read_mostly = 0x50520001;
+static bool enable_ipv4 __read_mostly = true;
+static bool enable_ipv6 __read_mostly = IS_ENABLED(CONFIG_IPV6);
 
-static char oif[IFNAMSIZ];
+static char oif[IFNAMSIZ] __read_mostly;
+static int oif_ifindex __read_mostly;
+static bool oif_notifier_reg;
 static char preset[16] = "ssh";
-static unsigned int ct_mark_bit = 30;
-static u32 ct_done_mask;
+static unsigned int ct_mark_bit __read_mostly = 30;
+static u32 ct_done_mask __read_mostly;
+
+/* Hot-path static keys, kept in sync with runtime booleans under config_mutex. */
+static DEFINE_STATIC_KEY_TRUE(key_observe_only);
+static DEFINE_STATIC_KEY_TRUE(key_auto_mode);
+static DEFINE_STATIC_KEY_TRUE(key_skip_private);
+static DEFINE_STATIC_KEY_FALSE(key_inbound_synack);
+static DEFINE_STATIC_KEY_FALSE(key_udp_stun);
+
+static int sync_net_hooks_locked(void);
+
+static void sync_static_key_locked(struct static_key *key, bool val)
+{
+	if (val)
+		static_key_enable(key);
+	else
+		static_key_disable(key);
+}
+
+static void sync_all_static_keys_locked(void)
+{
+	sync_static_key_locked(&key_observe_only.key, observe_only);
+	sync_static_key_locked(&key_auto_mode.key, auto_mode);
+	sync_static_key_locked(&key_skip_private.key, skip_private);
+	sync_static_key_locked(&key_inbound_synack.key, inbound_synack);
+	sync_static_key_locked(&key_udp_stun.key, udp_stun);
+}
 
 static int param_set_bool_ro_safe(const char *val, const struct kernel_param *kp)
 {
@@ -193,9 +238,10 @@ static const struct kernel_param_ops nf_preface_bool_ops = {
 	.get = param_get_bool_ro_safe,
 };
 
-static int param_set_enabled(const char *val, const struct kernel_param *kp)
+static int param_set_bool_with_key(const char *val, bool *target,
+				   struct static_key *key)
 {
-	bool v;
+	bool v, old;
 	int ret;
 
 	ret = kstrtobool(val, &v);
@@ -203,12 +249,66 @@ static int param_set_enabled(const char *val, const struct kernel_param *kp)
 		return ret;
 
 	mutex_lock(&config_mutex);
+	old = *target;
+	WRITE_ONCE(*target, v);
+	if (module_ready && old != v)
+		sync_static_key_locked(key, v);
+	mutex_unlock(&config_mutex);
+	return 0;
+}
+
+static int param_set_auto_mode(const char *val, const struct kernel_param *kp)
+{
+	return param_set_bool_with_key(val, &auto_mode, &key_auto_mode.key);
+}
+
+static const struct kernel_param_ops nf_preface_auto_mode_ops = {
+	.set = param_set_auto_mode,
+	.get = param_get_bool_ro_safe,
+};
+
+static int param_set_skip_private(const char *val, const struct kernel_param *kp)
+{
+	return param_set_bool_with_key(val, &skip_private, &key_skip_private.key);
+}
+
+static const struct kernel_param_ops nf_preface_skip_private_ops = {
+	.set = param_set_skip_private,
+	.get = param_get_bool_ro_safe,
+};
+
+static int param_set_udp_stun(const char *val, const struct kernel_param *kp)
+{
+	return param_set_bool_with_key(val, &udp_stun, &key_udp_stun.key);
+}
+
+static const struct kernel_param_ops nf_preface_udp_stun_ops = {
+	.set = param_set_udp_stun,
+	.get = param_get_bool_ro_safe,
+};
+
+static int param_set_enabled(const char *val, const struct kernel_param *kp)
+{
+	bool v, old;
+	int ret;
+
+	ret = kstrtobool(val, &v);
+	if (ret)
+		return ret;
+
+	mutex_lock(&config_mutex);
+	old = enabled;
 	WRITE_ONCE(enabled, v);
+	if (module_ready) {
+		ret = sync_net_hooks_locked();
+		if (ret)
+			WRITE_ONCE(enabled, old);
+	}
 	mutex_unlock(&config_mutex);
 
-	if (!v)
+	if (!ret && !v)
 		drain_deferred_queues();
-	return 0;
+	return ret;
 }
 
 static const struct kernel_param_ops nf_preface_enabled_ops = {
@@ -218,7 +318,7 @@ static const struct kernel_param_ops nf_preface_enabled_ops = {
 
 static int param_set_enable_ipv4(const char *val, const struct kernel_param *kp)
 {
-	bool v;
+	bool v, old;
 	int ret;
 
 	ret = kstrtobool(val, &v);
@@ -226,12 +326,18 @@ static int param_set_enable_ipv4(const char *val, const struct kernel_param *kp)
 		return ret;
 
 	mutex_lock(&config_mutex);
+	old = enable_ipv4;
 	WRITE_ONCE(enable_ipv4, v);
+	if (module_ready) {
+		ret = sync_net_hooks_locked();
+		if (ret)
+			WRITE_ONCE(enable_ipv4, old);
+	}
 	mutex_unlock(&config_mutex);
 
-	if (!v)
+	if (!ret && !v)
 		drain_deferred_queues();
-	return 0;
+	return ret;
 }
 
 static const struct kernel_param_ops nf_preface_ipv4_ops = {
@@ -241,7 +347,7 @@ static const struct kernel_param_ops nf_preface_ipv4_ops = {
 
 static int param_set_observe_only(const char *val, const struct kernel_param *kp)
 {
-	bool v;
+	bool v, old;
 	int ret;
 
 	ret = kstrtobool(val, &v);
@@ -259,7 +365,10 @@ static int param_set_observe_only(const char *val, const struct kernel_param *kp
 		pr_warn_ratelimited("cannot disable observe_only while inbound_synack=1\n");
 		return -EOPNOTSUPP;
 	}
+	old = observe_only;
 	WRITE_ONCE(observe_only, v);
+	if (module_ready && old != v)
+		sync_static_key_locked(&key_observe_only.key, v);
 	mutex_unlock(&config_mutex);
 
 	if (v)
@@ -274,7 +383,7 @@ static const struct kernel_param_ops nf_preface_observe_ops = {
 
 static int param_set_inbound_synack(const char *val, const struct kernel_param *kp)
 {
-	bool v;
+	bool v, old;
 	int ret;
 
 	ret = kstrtobool(val, &v);
@@ -287,7 +396,10 @@ static int param_set_inbound_synack(const char *val, const struct kernel_param *
 		pr_warn_ratelimited("inbound_synack is supported only in observe_only=1 mode\n");
 		return -EOPNOTSUPP;
 	}
+	old = inbound_synack;
 	WRITE_ONCE(inbound_synack, v);
+	if (module_ready && old != v)
+		sync_static_key_locked(&key_inbound_synack.key, v);
 	mutex_unlock(&config_mutex);
 
 	if (!v)
@@ -302,7 +414,7 @@ static const struct kernel_param_ops nf_preface_inbound_ops = {
 
 static int param_set_enable_ipv6(const char *val, const struct kernel_param *kp)
 {
-	bool v;
+	bool v, old;
 	int ret;
 
 	ret = kstrtobool(val, &v);
@@ -315,12 +427,18 @@ static int param_set_enable_ipv6(const char *val, const struct kernel_param *kp)
 	}
 
 	mutex_lock(&config_mutex);
+	old = enable_ipv6;
 	WRITE_ONCE(enable_ipv6, v);
+	if (module_ready) {
+		ret = sync_net_hooks_locked();
+		if (ret)
+			WRITE_ONCE(enable_ipv6, old);
+	}
 	mutex_unlock(&config_mutex);
 
-	if (!v)
+	if (!ret && !v)
 		drain_deferred_queues();
-	return 0;
+	return ret;
 }
 
 static const struct kernel_param_ops nf_preface_ipv6_ops = {
@@ -486,7 +604,7 @@ MODULE_PARM_DESC(enabled, "Master enable switch (default: false)");
 module_param_cb(observe_only, &nf_preface_observe_ops, &observe_only, 0644);
 MODULE_PARM_DESC(observe_only, "Passive observation only; false enables outbound synthetic packets (default: true)");
 
-module_param_cb(auto_mode, &nf_preface_bool_ops, &auto_mode, 0644);
+module_param_cb(auto_mode, &nf_preface_auto_mode_ops, &auto_mode, 0644);
 MODULE_PARM_DESC(auto_mode, "Match established external TCP flows automatically; false requires skb->mark == fwmark (default: true)");
 
 module_param_cb(inbound_synack, &nf_preface_inbound_ops, &inbound_synack, 0644);
@@ -495,7 +613,7 @@ MODULE_PARM_DESC(inbound_synack, "Handle inbound TCP SYN+ACK flows (passive obse
 module_param_cb(synack_delay_us, &nf_preface_synack_delay_ops, &synack_delay_us, 0644);
 MODULE_PARM_DESC(synack_delay_us, "Delay in microseconds before sending active inbound SYN+ACK decoy (0..10000, default: 1000)");
 
-module_param_cb(skip_private, &nf_preface_bool_ops, &skip_private, 0644);
+module_param_cb(skip_private, &nf_preface_skip_private_ops, &skip_private, 0644);
 MODULE_PARM_DESC(skip_private, "Skip RFC1918/CGNAT/link-local/ULA/documentation destinations (default: true)");
 
 module_param_cb(ttl, &nf_preface_ttl_ops, &ttl, 0644);
@@ -510,7 +628,7 @@ MODULE_PARM_DESC(bad_seq, "Offset synthetic TCP seq behind RCV.NXT for RFC 793 d
 module_param_cb(ts_paws, &nf_preface_bool_ops, &ts_paws, 0644);
 MODULE_PARM_DESC(ts_paws, "Attach stale RFC 7323 TCP Timestamp option for PAWS discard when peer uses timestamps (default: false)");
 
-module_param_cb(udp_stun, &nf_preface_bool_ops, &udp_stun, 0644);
+module_param_cb(udp_stun, &nf_preface_udp_stun_ops, &udp_stun, 0644);
 MODULE_PARM_DESC(udp_stun, "Enable UDP flow observation or once-per-flow RFC 5389 STUN Binding Request decoy (default: false)");
 
 module_param_cb(udp_ttl, &nf_preface_udp_ttl_ops, &udp_ttl, 0644);
@@ -612,10 +730,18 @@ struct nf_preface_stats_snapshot {
 static DEFINE_PER_CPU(struct nf_preface_stats, pcpu_stats);
 
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
+/*
+ * @armed is protected by @lock and is true from the moment the timer is started
+ * until its callback decides, under @lock, not to rearm. hrtimer_active() cannot
+ * be used for this: it stays true after the callback has dropped @lock for the
+ * last time, so a concurrent enqueue could skip starting the timer and strand
+ * its skb.
+ */
 struct nf_preface_deferred_q {
 	spinlock_t lock;
 	struct sk_buff_head list;
 	struct hrtimer timer;
+	bool armed;
 };
 
 static DEFINE_PER_CPU(struct nf_preface_deferred_q, pcpu_deferred);
@@ -641,14 +767,49 @@ do {									\
 
 /* ---------- Helpers ---------- */
 
+static int nf_preface_netdev_event(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	if (!net_eq(dev_net(dev), &init_net))
+		return NOTIFY_DONE;
+
+	switch (event) {
+	case NETDEV_REGISTER:
+	case NETDEV_CHANGENAME:
+		if (strncmp(dev->name, oif, IFNAMSIZ) == 0)
+			WRITE_ONCE(oif_ifindex, dev->ifindex);
+		else if (READ_ONCE(oif_ifindex) == dev->ifindex)
+			WRITE_ONCE(oif_ifindex, 0);
+		break;
+	case NETDEV_UNREGISTER:
+		if (READ_ONCE(oif_ifindex) == dev->ifindex)
+			WRITE_ONCE(oif_ifindex, 0);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nf_preface_netdev_nb = {
+	.notifier_call = nf_preface_netdev_event,
+};
+
 static inline bool oif_allowed(const struct net_device *out)
 {
 	if (!out)
 		return false;
 	if (out->flags & IFF_LOOPBACK)
 		return false;
-	if (oif[0] != '\0' && strncmp(out->name, oif, IFNAMSIZ) != 0)
-		return false;
+	if (oif[0] != '\0') {
+		int target = READ_ONCE(oif_ifindex);
+
+		if (target <= 0 || out->ifindex != target)
+			return false;
+	}
 	return true;
 }
 
@@ -877,6 +1038,7 @@ static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
 	spin_lock_irqsave(&q->lock, flags);
 	if (unlikely(!global_active)) {
 		__skb_queue_purge(&q->list);
+		q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -925,19 +1087,18 @@ static enum hrtimer_restart nf_preface_deferred_cb(struct hrtimer *timer)
 	if (unlikely(!READ_ONCE(enabled) || READ_ONCE(observe_only) ||
 		     !READ_ONCE(inbound_synack))) {
 		__skb_queue_purge(&q->list);
+		q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	next = skb_peek(&q->list);
 	if (next) {
-		ktime_t delta = ktime_sub(next->tstamp, ktime_get());
-
-		if (delta <= 0)
-			delta = ns_to_ktime(1000);
-		hrtimer_forward_now(timer, delta);
+		/* Absolute deadline; if already past, the timer refires at once. */
+		hrtimer_set_expires(timer, next->tstamp);
 		spin_unlock_irqrestore(&q->lock, flags);
 		return HRTIMER_RESTART;
 	}
+	q->armed = false;
 	spin_unlock_irqrestore(&q->lock, flags);
 	return HRTIMER_NORESTART;
 }
@@ -966,10 +1127,11 @@ static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
 
 	skb->tstamp = ktime_add_us(ktime_get(), delay_us);
 	__skb_queue_tail(&q->list, skb);
-	if (!hrtimer_active(&q->timer))
-		hrtimer_start(&q->timer,
-			      ns_to_ktime((u64)delay_us * NSEC_PER_USEC),
-			      HRTIMER_MODE_REL_SOFT);
+	if (!q->armed) {
+		q->armed = true;
+		hrtimer_start(&q->timer, skb->tstamp,
+			      HRTIMER_MODE_ABS_PINNED_SOFT);
+	}
 	spin_unlock_irqrestore(&q->lock, flags);
 	put_cpu_ptr(&pcpu_deferred);
 	return 0;
@@ -1232,15 +1394,15 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	unsigned int sent_pkts, alloc_errs;
 #endif
 
-	if (!READ_ONCE(enabled) || !READ_ONCE(enable_ipv4))
+	if (unlikely(!READ_ONCE(enabled) || !READ_ONCE(enable_ipv4)))
 		return NF_ACCEPT;
 
 	ct = nf_ct_get(skb, &ctinfo);
 	if (ctinfo == IP_CT_UNTRACKED)
 		return NF_ACCEPT;
 
-	observe = READ_ONCE(observe_only);
-	is_auto = READ_ONCE(auto_mode);
+	observe = static_branch_likely(&key_observe_only);
+	is_auto = static_branch_likely(&key_auto_mode);
 
 	if (!is_auto) {
 		if (skb->mark != READ_ONCE(fwmark))
@@ -1279,7 +1441,8 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	}
 
 	if (iph->protocol != IPPROTO_TCP &&
-	    !(iph->protocol == IPPROTO_UDP && READ_ONCE(udp_stun)))
+	    !(iph->protocol == IPPROTO_UDP &&
+	      static_branch_unlikely(&key_udp_stun)))
 		return NF_ACCEPT;
 
 	if (unlikely(ip_is_fragment(iph))) {
@@ -1289,7 +1452,8 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 
 	daddr_host = ntohl(iph->daddr);
 	if (nf_preface_ipv4_is_non_unicast(daddr_host) ||
-	    (READ_ONCE(skip_private) && nf_preface_ipv4_is_private(daddr_host))) {
+	    (static_branch_likely(&key_skip_private) &&
+	     nf_preface_ipv4_is_private(daddr_host))) {
 		nf_preface_stat_inc(skipped_private_packets);
 		return NF_ACCEPT;
 	}
@@ -1357,7 +1521,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	is_synack = nf_preface_tcp_flags_is_synack(th->syn, th->ack,
 						   th->fin, th->rst);
 	if (is_synack) {
-		if (!READ_ONCE(inbound_synack) ||
+		if (!static_branch_unlikely(&key_inbound_synack) ||
 		    (is_auto && ctinfo != IP_CT_ESTABLISHED_REPLY))
 			return NF_ACCEPT;
 
@@ -1479,15 +1643,15 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	unsigned int sent_pkts, alloc_errs;
 #endif
 
-	if (!READ_ONCE(enabled) || !READ_ONCE(enable_ipv6))
+	if (unlikely(!READ_ONCE(enabled) || !READ_ONCE(enable_ipv6)))
 		return NF_ACCEPT;
 
 	ct = nf_ct_get(skb, &ctinfo);
 	if (ctinfo == IP_CT_UNTRACKED)
 		return NF_ACCEPT;
 
-	observe = READ_ONCE(observe_only);
-	is_auto = READ_ONCE(auto_mode);
+	observe = static_branch_likely(&key_observe_only);
+	is_auto = static_branch_likely(&key_auto_mode);
 
 	if (!is_auto) {
 		if (skb->mark != READ_ONCE(fwmark))
@@ -1526,10 +1690,11 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 
 	/* Only direct TCP (or UDP when udp_stun=1) without IPv6 extension headers is supported. */
 	if (ip6h->nexthdr != IPPROTO_TCP &&
-	    !(ip6h->nexthdr == IPPROTO_UDP && READ_ONCE(udp_stun))) {
+	    !(ip6h->nexthdr == IPPROTO_UDP &&
+	      static_branch_unlikely(&key_udp_stun))) {
 		if (ct && (nf_ct_protonum(ct) == IPPROTO_TCP ||
 			   (nf_ct_protonum(ct) == IPPROTO_UDP &&
-			    READ_ONCE(udp_stun))))
+			    static_branch_unlikely(&key_udp_stun))))
 			nf_preface_stat_inc(skipped_unsupported_packets);
 		return NF_ACCEPT;
 	}
@@ -1540,7 +1705,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	w3 = ntohl(ip6h->daddr.s6_addr32[3]);
 
 	if (nf_preface_ipv6_is_non_unicast(w0, w1, w2, w3) ||
-	    (READ_ONCE(skip_private) &&
+	    (static_branch_likely(&key_skip_private) &&
 	     nf_preface_ipv6_is_private(w0, w1, w2, w3))) {
 		nf_preface_stat_inc(skipped_private_packets);
 		return NF_ACCEPT;
@@ -1609,7 +1774,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	is_synack = nf_preface_tcp_flags_is_synack(th->syn, th->ack,
 						   th->fin, th->rst);
 	if (is_synack) {
-		if (!READ_ONCE(inbound_synack) ||
+		if (!static_branch_unlikely(&key_inbound_synack) ||
 		    (is_auto && ctinfo != IP_CT_ESTABLISHED_REPLY))
 			return NF_ACCEPT;
 
@@ -2097,17 +2262,113 @@ static void drain_deferred_queues(void)
 
 		spin_lock_irqsave(&q->lock, flags);
 		__skb_queue_purge(&q->list);
+		/*
+		 * A cancelled timer never runs its callback, so clear @armed here.
+		 * If a racing enqueue restarted the timer, leave it to the callback.
+		 */
+		if (!hrtimer_active(&q->timer))
+			q->armed = false;
 		spin_unlock_irqrestore(&q->lock, flags);
 	}
 }
 #endif
 
+static int sync_net_hooks_locked(void)
+{
+	bool want_v4 = enabled && enable_ipv4;
+	bool unreg_v4 = false;
+	bool need_sync = false;
+#if IS_ENABLED(CONFIG_IPV6)
+	bool want_v6 = enabled && enable_ipv6;
+	bool unreg_v6 = false;
+	bool added_v4 = false;
+#endif
+	int ret = 0;
+
+	lockdep_assert_held(&config_mutex);
+
+	if (!want_v4 && v4_active) {
+		nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+		v4_active = false;
+		unreg_v4 = true;
+		need_sync = true;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (!want_v6 && v6_active) {
+		nf_unregister_net_hook(&init_net, &nf_preface_hook_v6);
+		v6_active = false;
+		unreg_v6 = true;
+		need_sync = true;
+	}
+#endif
+
+	if (need_sync) {
+		/*
+		 * nf_unregister_net_hook() does not wait for hooks already
+		 * running on other CPUs. Wait before draining deferred timers
+		 * and releasing conntrack references.
+		 */
+		synchronize_net();
+		drain_deferred_queues();
+		if (unreg_v4)
+			nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+#if IS_ENABLED(CONFIG_IPV6)
+		if (unreg_v6)
+			nf_ct_netns_put(&init_net, NFPROTO_IPV6);
+#endif
+	}
+
+	if (want_v4 && !v4_active) {
+		ret = nf_ct_netns_get(&init_net, NFPROTO_IPV4);
+		if (ret) {
+			pr_err("nf_ct_netns_get(ipv4) failed: %d\n", ret);
+			return ret;
+		}
+		ret = nf_register_net_hook(&init_net, &nf_preface_hook_v4);
+		if (ret) {
+			pr_err("nf_register_net_hook(ipv4) failed: %d\n", ret);
+			nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+			return ret;
+		}
+		v4_active = true;
+#if IS_ENABLED(CONFIG_IPV6)
+		added_v4 = true;
+#endif
+	}
+
+#if IS_ENABLED(CONFIG_IPV6)
+	if (want_v6 && !v6_active) {
+		ret = nf_ct_netns_get(&init_net, NFPROTO_IPV6);
+		if (ret) {
+			pr_err("nf_ct_netns_get(ipv6) failed: %d\n", ret);
+			goto err_v6;
+		}
+		ret = nf_register_net_hook(&init_net, &nf_preface_hook_v6);
+		if (ret) {
+			pr_err("nf_register_net_hook(ipv6) failed: %d\n", ret);
+			nf_ct_netns_put(&init_net, NFPROTO_IPV6);
+			goto err_v6;
+		}
+		v6_active = true;
+	}
+	return 0;
+
+err_v6:
+	if (added_v4) {
+		nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+		v4_active = false;
+		synchronize_net();
+		drain_deferred_queues();
+		nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+	}
+	return ret;
+#else
+	return 0;
+#endif
+}
+
 static int __init nf_preface_init(void)
 {
-	bool ct_v4_ref = false, v4_hook_reg = false;
-#if IS_ENABLED(CONFIG_IPV6)
-	bool ct_v6_ref = false, v6_hook_reg = false;
-#endif
 	int cpu, ret;
 
 	if (!nf_preface_ct_mark_bit_valid(ct_mark_bit)) {
@@ -2185,12 +2446,13 @@ static int __init nf_preface_init(void)
 
 			spin_lock_init(&q->lock);
 			__skb_queue_head_init(&q->list);
+			q->armed = false;
 #ifdef NF_PREFACE_HAVE_HRTIMER_SETUP
 			hrtimer_setup(&q->timer, nf_preface_deferred_cb,
-				      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+				      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_SOFT);
 #else
 			hrtimer_init(&q->timer, CLOCK_MONOTONIC,
-				     HRTIMER_MODE_REL_SOFT);
+				     HRTIMER_MODE_ABS_PINNED_SOFT);
 			q->timer.function = nf_preface_deferred_cb;
 #endif
 		}
@@ -2209,35 +2471,14 @@ static int __init nf_preface_init(void)
 	if (ret)
 		goto err_cleanup;
 
-	ret = nf_ct_netns_get(&init_net, NFPROTO_IPV4);
-	if (ret) {
-		pr_err("nf_ct_netns_get(ipv4) failed: %d\n", ret);
-		goto err_cleanup;
+	if (oif[0] != '\0') {
+		ret = register_netdevice_notifier(&nf_preface_netdev_nb);
+		if (ret) {
+			pr_err("register_netdevice_notifier failed: %d\n", ret);
+			goto err_cleanup;
+		}
+		oif_notifier_reg = true;
 	}
-	ct_v4_ref = true;
-
-	ret = nf_register_net_hook(&init_net, &nf_preface_hook_v4);
-	if (ret) {
-		pr_err("nf_register_net_hook(ipv4) failed: %d\n", ret);
-		goto err_cleanup;
-	}
-	v4_hook_reg = true;
-
-#if IS_ENABLED(CONFIG_IPV6)
-	ret = nf_ct_netns_get(&init_net, NFPROTO_IPV6);
-	if (ret) {
-		pr_err("nf_ct_netns_get(ipv6) failed: %d\n", ret);
-		goto err_cleanup;
-	}
-	ct_v6_ref = true;
-
-	ret = nf_register_net_hook(&init_net, &nf_preface_hook_v6);
-	if (ret) {
-		pr_err("nf_register_net_hook(ipv6) failed: %d\n", ret);
-		goto err_cleanup;
-	}
-	v6_hook_reg = true;
-#endif
 
 #if IS_ENABLED(CONFIG_PROC_FS)
 	proc_dir = proc_mkdir(NF_PREFACE_PROC_DIR, NULL);
@@ -2253,6 +2494,15 @@ static int __init nf_preface_init(void)
 		goto err_cleanup;
 	}
 #endif
+
+	mutex_lock(&config_mutex);
+	sync_all_static_keys_locked();
+	ret = sync_net_hooks_locked();
+	if (!ret)
+		module_ready = true;
+	mutex_unlock(&config_mutex);
+	if (ret)
+		goto err_cleanup;
 
 	pr_info("loaded v%s (enabled=%u observe_only=%u auto_mode=%u inbound_synack=%u synack_delay_us=%u skip_private=%u oif=%s ttl=%u bad_csum=%u bad_seq=%u ts_paws=%u udp_stun=%u udp_ttl=%u udp_port=%u repeat=%u preset=%s ct_mark=0x%08x ipv4=%u ipv6=%u)\n",
 		NF_PREFACE_VERSION, (unsigned int)enabled,
@@ -2273,22 +2523,19 @@ err_cleanup:
 		proc_dir = NULL;
 	}
 #endif
-#if IS_ENABLED(CONFIG_IPV6)
-	if (v6_hook_reg)
-		nf_unregister_net_hook(&init_net, &nf_preface_hook_v6);
-#endif
-	if (v4_hook_reg)
-		nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+	mutex_lock(&config_mutex);
+	module_ready = false;
+	WRITE_ONCE(enabled, false);
+	sync_net_hooks_locked();
+	mutex_unlock(&config_mutex);
 	drain_deferred_queues();
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
 	WRITE_ONCE(deferred_ready, false);
 #endif
-#if IS_ENABLED(CONFIG_IPV6)
-	if (ct_v6_ref)
-		nf_ct_netns_put(&init_net, NFPROTO_IPV6);
-#endif
-	if (ct_v4_ref)
-		nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+	if (oif_notifier_reg) {
+		unregister_netdevice_notifier(&nf_preface_netdev_nb);
+		oif_notifier_reg = false;
+	}
 	free_active_payload_sync();
 	return ret;
 }
@@ -2302,21 +2549,22 @@ static void __exit nf_preface_exit(void)
 	}
 #endif
 
-#if IS_ENABLED(CONFIG_IPV6)
-	nf_unregister_net_hook(&init_net, &nf_preface_hook_v6);
-#endif
-	nf_unregister_net_hook(&init_net, &nf_preface_hook_v4);
+	mutex_lock(&config_mutex);
+	module_ready = false;
+	WRITE_ONCE(enabled, false);
+	sync_net_hooks_locked();
+	mutex_unlock(&config_mutex);
 
-	/* All hooks are unregistered; cancel timers and free queued skbs. */
+	/* Ensure any remaining deferred timers/queues are drained. */
 	drain_deferred_queues();
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
 	WRITE_ONCE(deferred_ready, false);
 #endif
 
-#if IS_ENABLED(CONFIG_IPV6)
-	nf_ct_netns_put(&init_net, NFPROTO_IPV6);
-#endif
-	nf_ct_netns_put(&init_net, NFPROTO_IPV4);
+	if (oif_notifier_reg) {
+		unregister_netdevice_notifier(&nf_preface_netdev_nb);
+		oif_notifier_reg = false;
+	}
 
 	free_active_payload_sync();
 

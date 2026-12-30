@@ -2,6 +2,22 @@
 
 All notable changes to `nf-preface` are documented in this file.
 
+## [Unreleased]
+
+### Fixed (`ACTIVE_TX=1`)
+- Module unload (and init rollback) now calls `synchronize_net()` between
+  unregistering hooks and draining the deferred queues. Previously a hook still
+  running on another CPU could arm a timer after the drain, which then fired
+  into freed module memory.
+- Deferred `SYN+ACK` decoys can no longer be stranded when enqueued while the
+  timer callback is finishing: timer state is tracked under the queue lock, and
+  the timer is pinned to its queue's CPU.
+- The deferred timer rearms for the next packet's exact deadline instead of
+  waking early and rearming repeatedly.
+
+### Tests
+- Added an unload-under-traffic integration test for `ACTIVE_TX=1`.
+
 ## [0.3.0] - 2026-12-21
 
 ### TCP Fooling, Fake TLS Preset & STUN UDP Decoy (`ACTIVE_TX=1`)
