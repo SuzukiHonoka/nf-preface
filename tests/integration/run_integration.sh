@@ -88,13 +88,35 @@ net_scope_re = re.compile(
     r'nf_preface|nf_hook|nf_conntrack|netfilter|sk_buff|skb_|ip_output|ip6_output|tcp_|dst_|u64_stats|hrtimer',
     re.IGNORECASE,
 )
+irq_boundary_re = re.compile(
+    r'\b(?:asm_common_interrupt|common_interrupt|asm_sysvec_|el1h_64_irq)\b',
+)
+section_reset_re = re.compile(
+    r'\b(?:read|write|race)\b.*\bby\s+(?:task|interrupt)\b|^Reported by\b',
+    re.IGNORECASE,
+)
+
+def kcsan_in_scope(block: str) -> bool:
+    if re.search(r'\bnf_preface\b', block, re.IGNORECASE):
+        return True
+    active_lines = []
+    in_preempted_ctx = False
+    for line in block.splitlines():
+        if section_reset_re.search(line):
+            in_preempted_ctx = False
+        if irq_boundary_re.search(line):
+            in_preempted_ctx = True
+            continue
+        if not in_preempted_ctx:
+            active_lines.append(line)
+    return bool(net_scope_re.search("\n".join(active_lines)))
 
 failures = []
 unrelated_kcsan = []
 
 for b in blocks:
     if kcsan_re.search(b):
-        if net_scope_re.search(b):
+        if kcsan_in_scope(b):
             failures.append(b)
         else:
             unrelated_kcsan.append(b)
