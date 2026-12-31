@@ -22,7 +22,7 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 #endif
 
-#define NF_PREFACE_VERSION		"0.3.0"
+#define NF_PREFACE_VERSION		"0.4.0"
 #define NF_PREFACE_MAX_PAYLOAD		1400U
 #define NF_PREFACE_TTL_MAX		255U
 #define NF_PREFACE_REPEAT_MIN		1U

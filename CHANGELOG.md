@@ -2,7 +2,7 @@
 
 All notable changes to `nf-preface` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-31
 
 ### Performance
 - Netfilter hooks and `nf_conntrack` references are now registered only while
