@@ -33,6 +33,7 @@ NFT_TABLE="nfp_test_fw"
 NFT_NAT_TABLE="nfp_test_nat"
 SERVER_PID=""
 FW_SERVER_PID=""
+CT_HOOKS_BASELINE=0
 DMESG_START_LINE="$(dmesg | wc -l)"
 
 log() { printf '[nf-preface-test] %s\n' "$*"; }
@@ -52,6 +53,7 @@ cleanup() {
 	ip netns del "$NS_SERVER" 2>/dev/null || true
 	ip link del veth_c_r 2>/dev/null || true
 	ip link del veth_s_r 2>/dev/null || true
+	ip link del nfp_wan 2>/dev/null || true
 	rmmod nf_preface_test 2>/dev/null || true
 	rmmod nf_preface 2>/dev/null || true
 }
@@ -89,10 +91,10 @@ net_scope_re = re.compile(
     re.IGNORECASE,
 )
 irq_boundary_re = re.compile(
-    r'\b(?:asm_common_interrupt|common_interrupt|asm_sysvec_|el1h_64_irq)\b',
+    r'\b(?:asm_common_interrupt|common_interrupt|asm_sysvec_\w+|el1h_64_irq)\b',
 )
 section_reset_re = re.compile(
-    r'\b(?:read|write|race)\b.*\bby\s+(?:task|interrupt)\b|^Reported by\b',
+    r'\b(?:read|write|race)\b.*\bby\s+(?:task|interrupt)\b',
     re.IGNORECASE,
 )
 
@@ -643,15 +645,10 @@ test_reload_stress() {
 	log "PASS: 10 load/unload cycles completed cleanly"
 }
 
-# Unload while SYN+ACKs are being forwarded, so hooks are in flight and deferred
-# timers are pending during nf_preface_exit(). Expects the module to be unloaded.
-test_unload_under_traffic() {
-	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
-		return 0
-	fi
-
-	local cycles="${UNLOAD_CYCLES:-30}" port=19030 ready_file tries=0 i attempts
-	log "Testing unload under live SYN+ACK traffic (${cycles} cycles)"
+# Continuously open and reset TCP connections through the init_net router, so the
+# POST_ROUTING hook keeps seeing SYN+ACKs. Stop with stop_synack_traffic.
+start_synack_traffic() {
+	local port="$1" ready_file tries=0
 	ready_file="$(mktemp -u)"
 	ip netns exec "$NS_SERVER" python3 - "$port" "$ready_file" <<'PY' &
 import socket, sys
@@ -668,7 +665,7 @@ PY
 	FW_SERVER_PID=$!
 	while [[ ! -f "$ready_file" ]]; do
 		tries=$((tries + 1))
-		[[ "$tries" -le 150 ]] || fail "Unload test listener did not become ready"
+		[[ "$tries" -le 150 ]] || fail "SYN+ACK traffic listener did not become ready"
 		sleep 0.1
 	done
 	rm -f "$ready_file"
@@ -691,6 +688,25 @@ while os.getppid() == parent:
     s.close()
 PY
 	SERVER_PID=$!
+}
+
+stop_synack_traffic() {
+	kill "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
+	wait "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
+	SERVER_PID=""
+	FW_SERVER_PID=""
+}
+
+# Unload while SYN+ACKs are being forwarded, so hooks are in flight and deferred
+# timers are pending during nf_preface_exit(). Expects the module to be unloaded.
+test_unload_under_traffic() {
+	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
+		return 0
+	fi
+
+	local cycles="${UNLOAD_CYCLES:-30}" tries i attempts
+	log "Testing unload under live SYN+ACK traffic (${cycles} cycles)"
+	start_synack_traffic 19030
 
 	for ((i = 1; i <= cycles; i++)); do
 		# Alternate short delays (callbacks running) and long ones (timers that
@@ -708,13 +724,133 @@ PY
 		rmmod nf_preface
 	done
 
-	kill "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
-	wait "$SERVER_PID" "$FW_SERVER_PID" 2>/dev/null || true
-	SERVER_PID=""
-	FW_SERVER_PID=""
+	stop_synack_traffic
 	# Outlast the maximum synack_delay_us so a leaked timer fires before the dmesg check.
 	sleep 0.1
 	log "PASS: ${cycles} unloads under live SYN+ACK traffic"
+}
+
+count_hooks() {
+	nft list hooks | grep -cE "$1" || true
+}
+
+assert_hooks() {
+	local desc="$1" want_v4="$2" want_v6="$3" want_ct="$4" v4 v6 ct
+	v4="$(count_hooks 'nf_preface_hook4')"
+	v6="$(count_hooks 'nf_preface_hook6')"
+	ct="$(count_hooks 'ipv[46]_conntrack')"
+	[[ "$v4" -eq "$want_v4" && "$v6" -eq "$want_v6" ]] || \
+		fail "$desc: expected hooks v4=${want_v4} v6=${want_v6}, got v4=${v4} v6=${v6}"
+	if [[ "$want_ct" == "baseline" ]]; then
+		[[ "$ct" -eq "$CT_HOOKS_BASELINE" ]] || \
+			fail "$desc: expected ${CT_HOOKS_BASELINE} conntrack hooks, got ${ct}"
+	else
+		[[ "$ct" -gt 0 ]] || fail "$desc: expected conntrack hooks to be registered"
+	fi
+	log "PASS: $desc (v4=${v4} v6=${v6} conntrack=${ct})"
+}
+
+# Hooks and conntrack references must exist only while enabled=1.
+test_lazy_hook_lifecycle() {
+	local params=/sys/module/nf_preface/parameters
+	log "Testing lazy hook and conntrack registration"
+	CT_HOOKS_BASELINE="$(count_hooks 'ipv[46]_conntrack')"
+
+	insmod "$MODULE_PATH"
+	assert_hooks "loaded with enabled=0" 0 0 baseline
+	echo 1 > "$params/enabled"
+	assert_hooks "enabled=1" 1 1 active
+	echo 0 > "$params/enable_ipv6"
+	assert_hooks "enable_ipv6=0" 1 0 active
+	echo 0 > "$params/enable_ipv4"
+	assert_hooks "enable_ipv4=0 enable_ipv6=0" 0 0 baseline
+	echo 1 > "$params/enable_ipv4"
+	echo 1 > "$params/enable_ipv6"
+	assert_hooks "both families re-enabled" 1 1 active
+	echo 0 > "$params/enabled"
+	assert_hooks "enabled=0 at runtime" 0 0 baseline
+	echo 1 > "$params/enabled"
+	rmmod nf_preface
+	assert_hooks "unloaded while enabled" 0 0 baseline
+}
+
+rename_link() {
+	ip link set "$1" down
+	ip link set "$1" name "$2"
+	ip link set "$2" up
+}
+
+# The cached oif ifindex must follow the configured name across renames.
+test_oif_rename() {
+	local absent matched away
+	log "Testing oif matching across interface renames"
+	insmod "$MODULE_PATH" enabled=1 skip_private=0 oif=nfp_wan
+
+	verify_tcp_transfer 4 10.200.2.2 19040
+	absent="$(stat_val observed_v4_out_packets)"
+	[[ "$absent" -eq 0 ]] || fail "oif=nfp_wan matched while no such interface exists ($absent)"
+
+	rename_link veth_s_r nfp_wan
+	verify_tcp_transfer 4 10.200.2.2 19041
+	matched="$(stat_val observed_v4_out_packets)"
+	[[ "$matched" -gt 0 ]] || fail "oif did not match after renaming veth_s_r to nfp_wan"
+
+	rename_link nfp_wan veth_s_r
+	verify_tcp_transfer 4 10.200.2.2 19042
+	away="$(stat_val observed_v4_out_packets)"
+	[[ "$away" -eq "$matched" ]] || fail "oif still matched after renaming away ($matched -> $away)"
+
+	rmmod nf_preface
+	log "PASS: oif follows interface renames (absent=${absent} matched=${matched} away=${away})"
+}
+
+# Race hook registration, static key updates and queue drains against each other
+# and against live packets, then unload.
+test_toggle_under_traffic() {
+	local params=/sys/module/nf_preface/parameters seconds="${TOGGLE_SECONDS:-5}"
+	local p pid tries=0 stat=observed_v4_in_synack_packets
+	local toggles=(enabled enable_ipv4 inbound_synack auto_mode) pids=()
+	log "Testing concurrent parameter toggles under live SYN+ACK traffic (${seconds}s)"
+
+	if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+		stat=inject_v4_in_synack_attempts
+		toggles+=(observe_only)
+		insmod "$MODULE_PATH" enabled=1 observe_only=0 inbound_synack=1 \
+			skip_private=0 bad_csum=1 synack_delay_us=3000
+	else
+		insmod "$MODULE_PATH" enabled=1 inbound_synack=1 skip_private=0
+	fi
+	start_synack_traffic 19050
+
+	for p in "${toggles[@]}"; do
+		(
+			end=$((SECONDS + seconds))
+			while [[ "$SECONDS" -lt "$end" ]]; do
+				echo 0 > "$params/$p"
+				echo 1 > "$params/$p"
+			done
+		) &
+		pids+=("$!")
+	done
+	for pid in "${pids[@]}"; do
+		wait "$pid" || fail "Parameter toggle loop failed"
+	done
+
+	# All toggles ended on 1; processing must resume from here.
+	if [[ "$EXPECT_ACTIVE_TX" == "1" ]]; then
+		echo 0 > "$params/observe_only"
+	fi
+	local before
+	before="$(stat_val "$stat")"
+	while [[ "$(stat_val "$stat")" -le "$before" ]]; do
+		tries=$((tries + 1))
+		[[ "$tries" -le 100 ]] || fail "$stat stopped increasing after toggles"
+		sleep 0.05
+	done
+
+	rmmod nf_preface
+	stop_synack_traffic
+	log "PASS: concurrent toggles under traffic, then live unload"
 }
 
 run_kunit_if_present
@@ -725,6 +861,9 @@ test_active_tx_if_compiled
 test_concurrent_config_and_traffic
 test_reload_stress
 test_unload_under_traffic
+test_lazy_hook_lifecycle
+test_oif_rename
+test_toggle_under_traffic
 check_kmemleak
 check_dmesg_clean
 log "ALL ISOLATED VM INTEGRATION TESTS PASSED"

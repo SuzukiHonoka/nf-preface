@@ -9,7 +9,7 @@ state.
 
 | Parameter | Default | Runtime Writable | Validation / Semantics |
 |---|---|:---:|---|
-| `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = hook exits immediately on first check. |
+| `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = no Netfilter hooks or conntrack references are registered. |
 | `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). Setting `0` is rejected with `-EOPNOTSUPP` in default builds unless compiled with `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` (`make ACTIVE_TX=1`). |
 | `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows automatically; `0` = match only packets with `skb->mark == fwmark`. |
 | `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`, or schedule a deferred post-`SYN+ACK` synthetic packet (`seq = synack.seq + 1`) when `observe_only=0`. |

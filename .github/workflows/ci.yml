@@ -290,10 +290,12 @@ jobs:
           ./scripts/config --enable CONFIG_NFT_CT
           ./scripts/config --enable CONFIG_NFT_NAT
           ./scripts/config --enable CONFIG_NFT_MASQ
+          ./scripts/config --enable CONFIG_NETFILTER_NETLINK_HOOK
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_KUNIT
           make olddefconfig
           grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
+          grep -qE '^CONFIG_NETFILTER_NETLINK_HOOK=[ym]$' .config
           grep -q '^CONFIG_KUNIT=y$' .config
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"
@@ -386,6 +388,7 @@ jobs:
           ./scripts/config --enable CONFIG_NFT_CT
           ./scripts/config --enable CONFIG_NFT_NAT
           ./scripts/config --enable CONFIG_NFT_MASQ
+          ./scripts/config --enable CONFIG_NETFILTER_NETLINK_HOOK
           ./scripts/config --enable CONFIG_PROC_FS
           ./scripts/config --enable CONFIG_DEBUG_FS
           ./scripts/config --enable CONFIG_DEBUG_KERNEL
@@ -404,6 +407,7 @@ jobs:
           fi
           make olddefconfig
           grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
+          grep -qE '^CONFIG_NETFILTER_NETLINK_HOOK=[ym]$' .config
           grep -q '^CONFIG_PROVE_LOCKING=y$' .config
           grep -q '^CONFIG_UBSAN=y$' .config
           if [ "${{ matrix.profile }}" = "kasan-ubsan-lockdep-kmemleak" ]; then

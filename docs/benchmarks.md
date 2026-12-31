@@ -11,8 +11,10 @@ Every benchmark run compares three states on the exact same topology, kernel,
 NIC offload settings, and `iperf3` workload:
 
 1. **`01_unloaded`**: `nf_preface.ko` not loaded (baseline).
-2. **`02_loaded_disabled`**: `nf_preface.ko` loaded with `enabled=0`.
+2. **`02_loaded_disabled`**: `nf_preface.ko` loaded with `enabled=0` (no hooks or
+   conntrack references registered).
 3. **`03_passive_observe`**: `nf_preface.ko` loaded with `enabled=1 observe_only=1`.
+   On a host without other conntrack users, this includes the cost of `nf_conntrack`.
 
 ## Required Environment Metadata
 
@@ -49,7 +51,21 @@ sudo TARGET_HOST=10.200.2.2 IFACE=eth0 DURATION=15 ITERS=5 STREAMS=4 \
 
 ## Recorded Results
 
-### Isolated VM veth Baseline (CI Run `50251980657`, commit `f60d354`)
+### Isolated VM veth, Lazy Hook Registration (commits `0e144f5`, `c0f5a1e`)
+
+- **Environment**: GitHub Actions `ubuntu-24.04` KVM guest (QEMU/virtme-ng, 2 vCPUs, 2 GiB RAM), Linux `6.12.123`, same `veth` topology and command as the baseline below.
+
+| Case | Run `52736838213` Median (Min–Max) | Run `52743725380` Median (Min–Max) | Iterations |
+|---|---:|---:|---:|
+| `01_unloaded` | 116.709 Gbps (115.902–117.186) | 113.060 Gbps (112.209–114.353) | 3 |
+| `02_loaded_disabled` (`enabled=0`) | 114.306 Gbps (111.089–116.718) | 118.145 Gbps (117.199–118.949) | 3 |
+| `03_passive_observe` (`enabled=1 observe_only=1 skip_private=0`) | 114.236 Gbps (112.908–115.523) | 114.748 Gbps (114.599–117.148) | 3 |
+
+**Interpretation & Caveats**:
+- `02_loaded_disabled` measured 2.1% below `01_unloaded` in one run and 4.5% above it in the other. The module registers no hooks in this state, so these differences indicate run-to-run noise, not overhead.
+- `03_passive_observe` stayed within that same noise (-2.1% and +1.5% vs. `01_unloaded`), so these runs cannot resolve the cost of conntrack plus the hook.
+
+### Isolated VM veth Baseline Before Lazy Registration (CI Run `50251980657`, commit `f60d354`)
 
 - **Environment**: GitHub Actions `ubuntu-24.04` KVM guest (QEMU/virtme-ng, 2 vCPUs, 2 GiB RAM), Linux `6.12.10` (`CONFIG_KASAN=n`, `CONFIG_PROVE_LOCKING=n`), isolated `veth` network namespaces (`nfp_bench_c` <-> `init_net` router <-> `nfp_bench_s`)
 - **Command**: `SELF_TEST_NETNS=1 DURATION=5 ITERS=3 STREAMS=2 ./scripts/benchmark.sh`
@@ -61,7 +77,7 @@ sudo TARGET_HOST=10.200.2.2 IFACE=eth0 DURATION=15 ITERS=5 STREAMS=4 \
 | `03_passive_observe` (`enabled=1 observe_only=1 skip_private=0`) | 63.623 Gbps (63.614–63.979) | 116.207 Gbps (115.886–116.392) | 3 |
 
 **Interpretation & Caveats**:
-- Across both runs, `01_unloaded` -> `02_loaded_disabled` drops by ~5–10% because loading `nf_preface.ko` calls `nf_ct_netns_get()`, which activates `nf_conntrack` hooks in `init_net` on a clean VM that had no prior stateful firewall rules. On hosts that already run stateful `nftables`/`iptables`/NAT, `nf_conntrack` is already active in the unloaded baseline.
+- Across both runs, `01_unloaded` -> `02_loaded_disabled` drops by ~5–10% because loading this older version called `nf_ct_netns_get()` unconditionally, which activated `nf_conntrack` hooks in `init_net` on a clean VM that had no prior stateful firewall rules. On hosts that already run stateful `nftables`/`iptables`/NAT, `nf_conntrack` is already active in the unloaded baseline.
 - Incremental overhead of `03_passive_observe` vs. `02_loaded_disabled` was ~0.34%–0.44% across the two runs (within VM run-to-run variance).
 - Absolute throughput differs across CI runs due to underlying shared GitHub Actions runner CPU hardware; compare only within the same run.
 

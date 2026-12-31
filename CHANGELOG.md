@@ -4,6 +4,20 @@ All notable changes to `nf-preface` are documented in this file.
 
 ## [Unreleased]
 
+### Performance
+- Netfilter hooks and `nf_conntrack` references are now registered only while
+  `enabled=1` and the address family is enabled. Loading the module with the
+  default `enabled=0` no longer activates connection tracking in `init_net`.
+- Hot-path booleans (`observe_only`, `auto_mode`, `skip_private`,
+  `inbound_synack`, `udp_stun`) use static keys, and runtime parameters are
+  `__read_mostly`.
+- `oif` is matched by an ifindex cached through a netdevice notifier, which
+  follows interface renames, instead of a per-packet string compare.
+
+### Changed
+- Writing `enabled`, `enable_ipv4` or `enable_ipv6` can now return an error if
+  hook or conntrack registration fails; the previous value is then kept.
+
 ### Fixed (`ACTIVE_TX=1`)
 - Module unload (and init rollback) now calls `synchronize_net()` between
   unregistering hooks and draining the deferred queues. Previously a hook still
@@ -17,6 +31,13 @@ All notable changes to `nf-preface` are documented in this file.
 
 ### Tests
 - Added an unload-under-traffic integration test for `ACTIVE_TX=1`.
+- Added integration tests for lazy hook registration, `oif` across interface
+  renames, and concurrent parameter toggles under traffic.
+- The KCSAN log filter ignores frames below an interrupt boundary, so races in
+  unrelated interrupt handlers (device or timer) no longer fail the suite.
+
+### CI
+- Added Linux 7.3 to the kernel matrix.
 
 ## [0.3.0] - 2026-12-21
 
