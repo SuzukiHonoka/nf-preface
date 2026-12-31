@@ -35,3 +35,5 @@ sudo NF_PREFACE_ISOLATED_VM=1 ./tests/integration/run_integration.sh
    `enabled=1`, per address family, and are gone after unload.
 9. `oif` matching across interface renames.
 10. Concurrent parameter toggles under live traffic, followed by a live unload.
+11. UDP flows handled from their first packet; exactly one decoy per flow, sent
+    ahead of the first datagram (`ACTIVE_TX=1`).

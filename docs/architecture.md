@@ -37,7 +37,7 @@ namespace (`init_net`) at priority `NF_IP_PRI_LAST - 1` (and
 | Load-time parameters (`oif`, `preset`, `ct_mark_bit`, `ct_done_mask`) | Validated once in `nf_preface_init()`; `oif_ifindex` cached via `register_netdevice_notifier()` when `oif` is set | Plain read / `READ_ONCE(oif_ifindex)` (integer compare instead of `strncmp()`) | `0444` sysfs attributes. |
 | `active_payload` (`__rcu`) | Serialized by `payload_write_mutex`; published via `rcu_assign_pointer()` | Packet hooks: `rcu_read_lock()` + `rcu_dereference()`. `/proc` read: `payload_write_mutex` + `GFP_KERNEL` copy | Previous payloads freed via `kfree_rcu()`. Exit path clears pointer under mutex and runs `synchronize_rcu()` + `rcu_barrier()`. |
 | `pcpu_stats` | `get_cpu_ptr()` + `u64_stats_update_begin_irqsave()` | `/proc/nf_preface/stats`: `u64_stats_fetch_begin()` / `u64_stats_fetch_retry()` | Tear-free 64-bit counters on 32-bit architectures; zero-overhead no-op sync on 64-bit; `CONFIG_DEBUG_PREEMPT`-safe. |
-| `ct->mark` bit | Atomic `try_cmpxchg()` + `nf_conntrack_event_cache(IPCT_MARK, ct)` | `READ_ONCE(ct->mark)` | Touched **only** in active mode on confirmed, eligible external TCP flows. Never modified in passive mode. |
+| `ct->mark` bit | Atomic `try_cmpxchg()` + `nf_conntrack_event_cache(IPCT_MARK, ct)` | `READ_ONCE(ct->mark)` | Touched **only** in active mode on eligible external flows: confirmed TCP, or UDP from its first packet when `udp_stun=1`. Never modified in passive mode. |
 
 ## Module Lifecycle
 

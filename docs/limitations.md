@@ -37,7 +37,7 @@ The module conservatively skips (returns `NF_ACCEPT` without injection):
 - IPv6 packets with extension headers before TCP (`ip6h->nexthdr != IPPROTO_TCP`)
 - IPsec / XFRM destinations (`dst_xfrm(dst) != NULL`)
 - Synthetic packets whose length (`L3 + 20 + payload_len`) exceeds `dst_mtu(dst)`
-- Unconfirmed conntrack entries (`!nf_ct_is_confirmed(ct)`)
+- Unconfirmed conntrack entries for TCP (`!nf_ct_is_confirmed(ct)`)
 - Non-unicast destinations (unspecified, loopback, multicast, broadcast)
 - Malformed IPv4 (`ihl < 5`) or TCP (`doff < 5` or truncated) headers
 
@@ -52,6 +52,13 @@ Active-mode once-per-flow tracking relies on `ct->mark & BIT(ct_mark_bit)`.
 External firewall rules that overwrite `ct->mark` without masking out this bit
 can cause duplicate tracking or clear the bit. In `auto_mode=0` with untracked
 traffic (`ct == NULL`), once-per-flow deduplication cannot use conntrack.
+
+With `udp_stun=1`, a UDP flow is claimed on its first packet, before conntrack
+confirms the entry. If that packet is then dropped by a later hook, or two CPUs
+send the first packets of the same flow at once, the unconfirmed entry is
+discarded with its mark and the flow can receive another decoy. With `udp_port=0`
+every external UDP flow qualifies, including single-packet DNS queries; set
+`udp_port` to limit this.
 
 ## 6. Non-Goals
 

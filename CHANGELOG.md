@@ -18,7 +18,15 @@ All notable changes to `nf-preface` are documented in this file.
 - Writing `enabled`, `enable_ipv4` or `enable_ipv6` can now return an error if
   hook or conntrack registration fails; the previous value is then kept.
 
+### Fixed
+- `udp_stun` in auto mode now handles a UDP flow from its first packet. It used to
+  wait until conntrack had seen a reply, so a client's opening packets went out
+  with no decoy ahead of them. With `udp_port=0` this now includes short flows
+  such as DNS queries, which previously never qualified.
+
 ### Fixed (`ACTIVE_TX=1`)
+- The deferred queue no longer takes its lock with preemption disabled, which is
+  invalid on `PREEMPT_RT` kernels, where that lock can sleep.
 - Module unload (and init rollback) now calls `synchronize_net()` between
   unregistering hooks and draining the deferred queues. Previously a hook still
   running on another CPU could arm a timer after the drain, which then fired
@@ -35,8 +43,10 @@ All notable changes to `nf-preface` are documented in this file.
   renames, and concurrent parameter toggles under traffic.
 - The KCSAN log filter ignores frames below an interrupt boundary, so races in
   unrelated interrupt handlers (device or timer) no longer fail the suite.
+- Added integration tests for the first packet of UDP flows (IPv4 and IPv6).
 
 ### CI
+- Added a `PREEMPT_RT` debug kernel (lockdep, UBSAN, atomic-sleep checks).
 - Added Linux 7.3 to the kernel matrix.
 
 ## [0.3.0] - 2026-12-21

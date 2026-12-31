@@ -11,7 +11,7 @@ state.
 |---|---|:---:|---|
 | `enabled` | `0` (`false`) | Yes (`0644`) | Master enable switch. `0` = no Netfilter hooks or conntrack references are registered. |
 | `observe_only` | `1` (`true`) | Yes (`0644`) | `1` = read-only passive observation (no packets sent, no `ct->mark` writes). Setting `0` is rejected with `-EOPNOTSUPP` in default builds unless compiled with `-DNF_PREFACE_EXPERIMENTAL_ACTIVE_TX` (`make ACTIVE_TX=1`). |
-| `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows automatically; `0` = match only packets with `skb->mark == fwmark`. |
+| `auto_mode` | `1` (`true`) | Yes (`0644`) | `1` = match established conntrack TCP flows (and, with `udp_stun=1`, UDP flows from their first packet) automatically; `0` = match only packets with `skb->mark == fwmark`. |
 | `inbound_synack` | `0` (`false`) | Yes (`0644`) | `1` = passively count inbound TCP `SYN+ACK` packets when `observe_only=1`, or schedule a deferred post-`SYN+ACK` synthetic packet (`seq = synack.seq + 1`) when `observe_only=0`. |
 | `synack_delay_us` | `1000` | Yes (`0644`) | Delay in microseconds (`0..10000`) before sending an active inbound `SYN+ACK` decoy via per-CPU softirq `hrtimer` (`0` = transmit immediately via `dst_output()`). |
 | `skip_private` | `1` (`true`) | Yes (`0644`) | `1` = skip RFC 1918, CGNAT (`100.64.0.0/10`), link-local, ULA, documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), benchmarking, discard, and local NAT64 destinations. Note: loopback, unspecified, multicast, and broadcast are **always** skipped even when `skip_private=0`. |
@@ -35,8 +35,9 @@ state.
 - **Passive mode (`observe_only=1`)**: `nf_preface` **never writes** `ct->mark`.
 - **Active mode (`observe_only=0`)**: `nf_preface` claims a single bit
   `ct_done_mask = BIT(ct_mark_bit)` (default bit 30 = `0x40000000`) atomically
-  via `try_cmpxchg()` on confirmed, eligible external TCP flows only.
-- **Unrelated flows**: Non-TCP, private/non-unicast, loopback, and non-matching
+  via `try_cmpxchg()` on eligible external flows only: confirmed TCP flows, and
+  UDP flows from their first packet when `udp_stun=1`.
+- **Unrelated flows**: Non-TCP (unless `udp_stun=1` for UDP), private/non-unicast, loopback, and non-matching
   `oif` flows never have `ct->mark` modified.
 - **Coexistence with `nftables` / `iptables`**:
   - Reserve `ct_mark_bit` exclusively for `nf_preface`.
