@@ -350,6 +350,7 @@ jobs:
         profile:
           - kasan-ubsan-lockdep-kmemleak
           - kcsan-ubsan-lockdep
+          - preempt-rt-ubsan-lockdep
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -402,8 +403,12 @@ jobs:
             ./scripts/config --enable CONFIG_KASAN_INLINE
             ./scripts/config --enable CONFIG_DEBUG_KMEMLEAK
             ./scripts/config --disable CONFIG_DEBUG_KMEMLEAK_DEFAULT_OFF
-          else
+          elif [ "${{ matrix.profile }}" = "kcsan-ubsan-lockdep" ]; then
             ./scripts/config --enable CONFIG_KCSAN
+          else
+            ./scripts/config --enable CONFIG_EXPERT
+            ./scripts/config --enable CONFIG_PREEMPT_RT
+            ./scripts/config --enable CONFIG_DEBUG_ATOMIC_SLEEP
           fi
           make olddefconfig
           grep -q '^CONFIG_NF_CONNTRACK_MARK=y$' .config
@@ -413,8 +418,11 @@ jobs:
           if [ "${{ matrix.profile }}" = "kasan-ubsan-lockdep-kmemleak" ]; then
             grep -q '^CONFIG_KASAN=y$' .config
             grep -q '^CONFIG_DEBUG_KMEMLEAK=y$' .config
-          else
+          elif [ "${{ matrix.profile }}" = "kcsan-ubsan-lockdep" ]; then
             grep -q '^CONFIG_KCSAN=y$' .config
+          else
+            grep -q '^CONFIG_PREEMPT_RT=y$' .config
+            grep -q '^CONFIG_DEBUG_ATOMIC_SLEEP=y$' .config
           fi
           make -j"$(nproc)" bzImage modules
           cd "${GITHUB_WORKSPACE}"

@@ -146,8 +146,9 @@ static const u8 preset_ftls[] = {
  *        for tear-free 64-bit snapshots on both 32-bit and 64-bit systems.
  *
  * 5. Conntrack mark bit (ct->mark & ct_done_mask):
- *      - Claimed atomically via try_cmpxchg() only in active mode on confirmed,
- *        eligible external TCP flows. Never modified in passive observation.
+ *      - Claimed atomically via try_cmpxchg() only in active mode on eligible
+ *        external flows: confirmed TCP, or UDP from its first packet when
+ *        udp_stun=1. Never modified in passive observation.
  */
 
 static DEFINE_MUTEX(config_mutex);
@@ -798,6 +799,20 @@ static struct notifier_block nf_preface_netdev_nb = {
 	.notifier_call = nf_preface_netdev_event,
 };
 
+/*
+ * TCP is handled once established. UDP has no handshake, so a flow stays
+ * IP_CT_NEW until a reply is seen; accept it to act on the first packet.
+ */
+static inline bool auto_ct_state_allowed(const struct nf_conn *ct,
+					 enum ip_conntrack_info ctinfo)
+{
+	if (ctinfo == IP_CT_ESTABLISHED || ctinfo == IP_CT_ESTABLISHED_REPLY)
+		return true;
+
+	return static_branch_unlikely(&key_udp_stun) &&
+	       ctinfo == IP_CT_NEW && nf_ct_protonum(ct) == IPPROTO_UDP;
+}
+
 static inline bool oif_allowed(const struct net_device *out)
 {
 	if (!out)
@@ -1108,18 +1123,21 @@ static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
 	struct nf_preface_deferred_q *q;
 	unsigned long flags;
 
-	q = get_cpu_ptr(&pcpu_deferred);
+	/*
+	 * Do not disable preemption here: on PREEMPT_RT q->lock is a sleeping
+	 * lock. The per-CPU queue only spreads load and q->lock protects all of
+	 * its state, so migrating to another CPU after this point is harmless.
+	 */
+	q = raw_cpu_ptr(&pcpu_deferred);
 	spin_lock_irqsave(&q->lock, flags);
 	if (unlikely(!READ_ONCE(enabled) || READ_ONCE(observe_only) ||
 		     !READ_ONCE(inbound_synack))) {
 		spin_unlock_irqrestore(&q->lock, flags);
-		put_cpu_ptr(&pcpu_deferred);
 		kfree_skb(skb);
 		return 0;
 	}
 	if (unlikely(skb_queue_len(&q->list) >= NF_PREFACE_DEFERRED_MAX_PER_CPU)) {
 		spin_unlock_irqrestore(&q->lock, flags);
-		put_cpu_ptr(&pcpu_deferred);
 		kfree_skb(skb);
 		nf_preface_stat_inc(deferred_queue_drops);
 		return -ENOSPC;
@@ -1133,7 +1151,6 @@ static int enqueue_deferred_decoy(struct sk_buff *skb, unsigned int delay_us)
 			      HRTIMER_MODE_ABS_PINNED_SOFT);
 	}
 	spin_unlock_irqrestore(&q->lock, flags);
-	put_cpu_ptr(&pcpu_deferred);
 	return 0;
 }
 
@@ -1410,8 +1427,7 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 	} else {
 		if (!ct)
 			return NF_ACCEPT;
-		if (ctinfo != IP_CT_ESTABLISHED &&
-		    ctinfo != IP_CT_ESTABLISHED_REPLY)
+		if (!auto_ct_state_allowed(ct, ctinfo))
 			return NF_ACCEPT;
 	}
 
@@ -1478,14 +1494,13 @@ static unsigned int nf_preface_hook4(void *priv, struct sk_buff *skb,
 		}
 
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
-		if (ct) {
-			if (unlikely(!nf_ct_is_confirmed(ct))) {
-				nf_preface_stat_inc(skipped_unsupported_packets);
-				return NF_ACCEPT;
-			}
-			if (!claim_ct_flow(ct))
-				return NF_ACCEPT;
-		}
+		/*
+		 * The first packet's conntrack entry is not confirmed yet: this
+		 * hook runs before NF_IP_PRI_CONNTRACK_CONFIRM. The mark is kept
+		 * when the entry is confirmed, so the flow is claimed only once.
+		 */
+		if (ct && !claim_ct_flow(ct))
+			return NF_ACCEPT;
 
 		nf_preface_stat_inc(inject_v4_udp_attempts);
 
@@ -1659,8 +1674,7 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 	} else {
 		if (!ct)
 			return NF_ACCEPT;
-		if (ctinfo != IP_CT_ESTABLISHED &&
-		    ctinfo != IP_CT_ESTABLISHED_REPLY)
+		if (!auto_ct_state_allowed(ct, ctinfo))
 			return NF_ACCEPT;
 	}
 
@@ -1731,14 +1745,9 @@ static unsigned int nf_preface_hook6(void *priv, struct sk_buff *skb,
 		}
 
 #ifdef NF_PREFACE_EXPERIMENTAL_ACTIVE_TX
-		if (ct) {
-			if (unlikely(!nf_ct_is_confirmed(ct))) {
-				nf_preface_stat_inc(skipped_unsupported_packets);
-				return NF_ACCEPT;
-			}
-			if (!claim_ct_flow(ct))
-				return NF_ACCEPT;
-		}
+		/* May be unconfirmed on the first packet; see nf_preface_hook4(). */
+		if (ct && !claim_ct_flow(ct))
+			return NF_ACCEPT;
 
 		nf_preface_stat_inc(inject_v6_udp_attempts);
 

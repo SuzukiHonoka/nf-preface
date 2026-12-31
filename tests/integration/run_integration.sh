@@ -774,10 +774,12 @@ test_lazy_hook_lifecycle() {
 	assert_hooks "unloaded while enabled" 0 0 baseline
 }
 
+# Renames the server-side router interface. Taking it down flushes its IPv6 address.
 rename_link() {
 	ip link set "$1" down
 	ip link set "$1" name "$2"
 	ip link set "$2" up
+	ip -6 addr replace fd00:200:2::1/64 dev "$2" nodad 2>/dev/null || true
 }
 
 # The cached oif ifindex must follow the configured name across renames.
@@ -853,6 +855,85 @@ test_toggle_under_traffic() {
 	log "PASS: concurrent toggles under traffic, then live unload"
 }
 
+# Send datagrams on one flow without any reply and report what the server sees.
+# Prints "<decoys> <index of first decoy or -1> <real datagrams>".
+probe_udp_flow() {
+	local family="$1" addr="$2" port="$3" count="$4" ready_file out_file tries=0
+	ready_file="$(mktemp -u)"
+	out_file="$(mktemp)"
+	ip netns exec "$NS_SERVER" python3 - "$family" "$addr" "$port" "$ready_file" > "$out_file" <<'PY' &
+import socket, sys
+fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM)
+s.bind((sys.argv[2], int(sys.argv[3])))
+s.settimeout(10.0)
+open(sys.argv[4], "w").close()
+got = []
+try:
+    while True:
+        data = s.recv(2048)
+        s.settimeout(1.0)
+        got.append(len(data) == 20 and data[:8] == bytes.fromhex("000100002112a442"))
+except socket.timeout:
+    pass
+print(sum(got), got.index(True) if True in got else -1, len(got) - sum(got))
+PY
+	SERVER_PID=$!
+	while [[ ! -f "$ready_file" ]]; do
+		tries=$((tries + 1))
+		[[ "$tries" -le 150 ]] || fail "UDP test server did not become ready"
+		sleep 0.1
+	done
+	ip netns exec "$NS_CLIENT" python3 - "$family" "$addr" "$port" "$count" <<'PY'
+import socket, sys, time
+fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM)
+s.connect((sys.argv[2], int(sys.argv[3])))
+for i in range(int(sys.argv[4])):
+    s.send(b"real-%d" % i)
+    time.sleep(0.02)
+PY
+	wait "$SERVER_PID" || true
+	SERVER_PID=""
+	cat "$out_file"
+	rm -f "$ready_file" "$out_file"
+}
+
+# The very first packet of a UDP flow must be handled, before any reply is seen.
+test_udp_first_packet() {
+	local fam addr result
+	log "Testing UDP handling from the first packet of a flow"
+
+	insmod "$MODULE_PATH" enabled=1 udp_stun=1 udp_port=19060 skip_private=0
+	for fam in 4 6; do
+		addr=10.200.2.2
+		[[ "$fam" == "4" ]] || addr=fd00:200:2::2
+		result="$(probe_udp_flow "$fam" "$addr" 19060 3)"
+		[[ "$result" == "0 -1 3" ]] || fail "passive IPv${fam} UDP altered traffic: $result"
+		[[ "$(stat_val "observed_v${fam}_udp_packets")" -eq 3 ]] || \
+			fail "expected 3 observed IPv${fam} UDP packets, got $(stat_val "observed_v${fam}_udp_packets")"
+	done
+	rmmod nf_preface
+	log "PASS: passive mode observes one-way UDP flows from the first packet"
+
+	if [[ "$EXPECT_ACTIVE_TX" != "1" ]]; then
+		return 0
+	fi
+
+	# udp_ttl=0 inherits the TTL so the decoy reaches the server and can be counted.
+	insmod "$MODULE_PATH" enabled=1 observe_only=0 udp_stun=1 udp_ttl=0 \
+		udp_port=19060 skip_private=0
+	for fam in 4 6; do
+		addr=10.200.2.2
+		[[ "$fam" == "4" ]] || addr=fd00:200:2::2
+		result="$(probe_udp_flow "$fam" "$addr" 19060 4)"
+		[[ "$result" == "1 0 4" ]] || \
+			fail "IPv${fam} UDP: expected one decoy ahead of 4 datagrams, got (decoys first_index real) = $result"
+	done
+	rmmod nf_preface
+	log "PASS: exactly one STUN decoy precedes the first datagram (IPv4 + IPv6)"
+}
+
 run_kunit_if_present
 setup_topology
 test_parameter_validation
@@ -864,6 +945,7 @@ test_unload_under_traffic
 test_lazy_hook_lifecycle
 test_oif_rename
 test_toggle_under_traffic
+test_udp_first_packet
 check_kmemleak
 check_dmesg_clean
 log "ALL ISOLATED VM INTEGRATION TESTS PASSED"
