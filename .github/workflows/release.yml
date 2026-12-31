@@ -33,6 +33,19 @@ jobs:
           test "${TAG_VER}" = "${HDR_VER}"
           test "${TAG_VER}" = "${DKMS_VER}"
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [${TAG_VER}]" '
+            index($0, "## [") == 1 { in_section = (index($0, heading) == 1); next }
+            in_section
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no entries for ${TAG_VER}"
+            exit 1
+          fi
+          cat release-notes.md
+
       - name: Create source release tarball and SHA-256 checksums
         run: |
           mkdir -p dist
@@ -50,4 +63,5 @@ jobs:
             "dist/nf-preface-${GITHUB_REF_NAME}.tar.gz" \
             "dist/SHA256SUMS" \
             --title "nf-preface ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
             --generate-notes
